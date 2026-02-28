@@ -5,7 +5,6 @@ Tests that DB operations persist correctly and survive manager restarts.
 
 import pytest
 
-from inforag.db.engine import Database
 from inforag.services.kb_manager import KnowledgebaseManager
 
 pytestmark = pytest.mark.integration
@@ -108,3 +107,55 @@ class TestDBIntegration:
         )
         assert batch_info["batch_id"] == batch["batch_id"]
         assert len(batch_info["documents"]) == 2
+
+    async def test_claim_for_processing_succeeds_first_time(self, integration_kb_manager):
+        """claim_for_processing returns 1 when document is in 'uploaded' status."""
+        kb = await integration_kb_manager.create_kb("Claim Test KB")
+        doc_info = await integration_kb_manager.save_upload(kb, "claim.txt", b"data")
+        doc_id = doc_info["id"]
+
+        async with integration_kb_manager._get_session() as session:
+            from inforag.db.repositories import DocumentRepository
+            repo = DocumentRepository(session)
+            rows = await repo.claim_for_processing(doc_id, expected_status="uploaded")
+            await session.commit()
+        assert rows == 1
+
+    async def test_claim_for_processing_fails_second_time(self, integration_kb_manager):
+        """claim_for_processing returns 0 when document is already claimed."""
+        kb = await integration_kb_manager.create_kb("Double Claim KB")
+        doc_info = await integration_kb_manager.save_upload(kb, "double.txt", b"data")
+        doc_id = doc_info["id"]
+
+        # First claim — should succeed
+        async with integration_kb_manager._get_session() as session:
+            from inforag.db.repositories import DocumentRepository
+            repo = DocumentRepository(session)
+            rows1 = await repo.claim_for_processing(doc_id, expected_status="uploaded")
+            await session.commit()
+        assert rows1 == 1
+
+        # Second claim — should fail (already processing)
+        async with integration_kb_manager._get_session() as session:
+            repo = DocumentRepository(session)
+            rows2 = await repo.claim_for_processing(doc_id, expected_status="uploaded")
+            await session.commit()
+        assert rows2 == 0
+
+    async def test_claim_updates_status_to_processing(self, integration_kb_manager):
+        """After claim, document status should be 'processing'."""
+        kb = await integration_kb_manager.create_kb("Status Check KB")
+        doc_info = await integration_kb_manager.save_upload(kb, "status.txt", b"data")
+        doc_id = doc_info["id"]
+
+        async with integration_kb_manager._get_session() as session:
+            from inforag.db.repositories import DocumentRepository
+            repo = DocumentRepository(session)
+            await repo.claim_for_processing(doc_id, expected_status="uploaded")
+            await session.commit()
+
+        # Verify status changed
+        async with integration_kb_manager._get_session() as session:
+            repo = DocumentRepository(session)
+            row = await repo.get_by_id(doc_id)
+            assert row.status == "processing"

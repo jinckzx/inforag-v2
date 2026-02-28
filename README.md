@@ -12,6 +12,7 @@ Built on [FastAPI](https://fastapi.tiangolo.com/) + [LightRAG](https://github.co
 - **Streaming Responses** — NDJSON streaming for real-time query output
 - **Knowledge Graph** — Entity/relationship extraction with graph query endpoints
 - **Custom Metadata** — Define typed fields (string/number/date) per KB, assign to documents, filter queries by metadata
+- **Configurable Storage Backends** — All 4 LightRAG storage dimensions (vector, graph, KV, doc_status) are configurable for horizontal scaling
 - **Configurable Vector DB** — NanoVectorDB (default), Qdrant, Milvus, PostgreSQL/pgvector, MongoDB Atlas, FAISS
 - **Multi-KB Query** — Fan-out queries across multiple KBs with LLM-powered answer merging
 - **Batch Upload** — Upload and process multiple documents in a single operation
@@ -56,6 +57,9 @@ Key settings in `.env`:
 | `EMBEDDING_MODEL` | `text-embedding-3-small` | Embedding model |
 | `DATABASE_URL` | `sqlite+aiosqlite:///./inforag.db` | SQLite or PostgreSQL |
 | `VECTOR_STORAGE` | `NanoVectorDBStorage` | Vector DB backend (see below) |
+| `GRAPH_STORAGE` | `NetworkXStorage` | Graph storage backend (see below) |
+| `KV_STORAGE` | `JsonKVStorage` | KV storage backend (see below) |
+| `DOC_STATUS_STORAGE` | `JsonDocStatusStorage` | Doc status storage backend (see below) |
 | `PARSER` | `auto` | Parser mode: `auto`, `simple`, or `advanced` (see below) |
 | `API_KEY` | _(empty = no auth)_ | Optional API key for authentication |
 | `PORT` | `8000` | Server port |
@@ -186,9 +190,75 @@ QDRANT_URL=http://localhost:6333
 
 Check active backend: `GET /api/v1/config/vector-backends`
 
+## Horizontal Scaling
+
+InfoRAG supports horizontal scaling (multiple pods/replicas) when all 4 LightRAG storage dimensions use remote backends instead of file-based defaults.
+
+### Storage Dimensions
+
+LightRAG uses 4 storage systems. By default, 3 of them store data as local files:
+
+| Dimension | Default (local) | Purpose |
+|-----------|----------------|---------|
+| `VECTOR_STORAGE` | `NanoVectorDBStorage` | Vector embeddings |
+| `GRAPH_STORAGE` | `NetworkXStorage` | Knowledge graph (`.graphml` files) |
+| `KV_STORAGE` | `JsonKVStorage` | Chunk metadata (7 JSON files per KB) |
+| `DOC_STATUS_STORAGE` | `JsonDocStatusStorage` | Document processing status |
+
+**Problem with local storage:** When running multiple pods, each pod has its own local files. If a pod dies, its graph/KV data is lost. Two pods writing locally means their state diverges.
+
+### Remote Backend Options
+
+| Dimension | PostgreSQL | Neo4j | MongoDB | Redis |
+|-----------|-----------|-------|---------|-------|
+| Graph | `PGGraphStorage` | `Neo4JStorage` | `MongoGraphStorage` | — |
+| KV | `PGKVStorage` | — | `MongoKVStorage` | `RedisKVStorage` |
+| Doc Status | `PGDocStatusStorage` | — | `MongoDocStatusStorage` | `RedisDocStatusStorage` |
+| Vector | `PGVectorStorage` | — | `MongoVectorDBStorage` | — |
+
+LightRAG reads connection env vars directly (e.g., `NEO4J_URI`, `POSTGRES_USER`, `REDIS_URI`).
+
+### Example Production `.env`
+
+```env
+# Vector storage (Qdrant)
+VECTOR_STORAGE=QdrantVectorDBStorage
+QDRANT_URL=http://qdrant:6333
+
+# Graph storage (Neo4j)
+GRAPH_STORAGE=Neo4JStorage
+NEO4J_URI=bolt://neo4j:7687
+NEO4J_USERNAME=neo4j
+NEO4J_PASSWORD=secret
+
+# KV + doc status storage (PostgreSQL)
+KV_STORAGE=PGKVStorage
+DOC_STATUS_STORAGE=PGDocStatusStorage
+POSTGRES_USER=inforag
+POSTGRES_PASSWORD=secret
+POSTGRES_DATABASE=inforag
+POSTGRES_HOST=postgres
+
+# InfoRAG metadata DB
+DATABASE_URL=postgresql+asyncpg://inforag:secret@postgres:5432/inforag
+```
+
+### Scaling Readiness Check
+
+```bash
+curl http://localhost:8000/api/v1/config/storage-backends
+```
+
+Returns `scaling_ready: true` when all 4 dimensions use remote backends. Also includes per-dimension details and env var configuration status.
+
+### Safety Features
+
+- **Distributed document lock** — Atomic database claim prevents two pods from processing the same document simultaneously
+- **UUID-based IDs** — Globally unique IDs (no per-process counters) eliminate ID collisions across pods
+
 ## API Reference
 
-54 endpoints organized into 8 groups. Full interactive docs at `/docs`.
+55 endpoints organized into 8 groups. Full interactive docs at `/docs`.
 
 ### Health & Configuration
 | Method | Endpoint | Description |
@@ -198,6 +268,7 @@ Check active backend: `GET /api/v1/config/vector-backends`
 | GET | `/api/v1/config` | System configuration |
 | GET | `/api/v1/config/parsers` | Parser status |
 | GET | `/api/v1/config/vector-backends` | Vector DB backends |
+| GET | `/api/v1/config/storage-backends` | All storage backends + scaling readiness |
 
 ### Knowledgebases
 | Method | Endpoint | Description |
@@ -329,7 +400,7 @@ Install driver: `pip install -e ".[pg]"`
 ```bash
 pip install -e ".[dev]"
 
-# All tests (384 total: 361 unit + 23 integration)
+# All tests (427 total: 401 unit + 26 integration)
 python -m pytest tests/ -v
 
 # Unit tests only (fast, no real RAG init)
@@ -342,7 +413,7 @@ python -m pytest tests/integration/ -v
 python scripts/e2e_test.py
 ```
 
-384 tests covering all endpoints, DB operations, metadata, vector backends, auth, parsers (pdfplumber tables, pypdf fallback, simple + advanced + auto modes), RAG initialization, KB lifecycle, and document processing.
+427 tests covering all endpoints, DB operations, metadata, vector/storage backends, horizontal scaling, distributed locking, auth, parsers (pdfplumber tables, pypdf fallback, simple + advanced + auto modes), RAG initialization, KB lifecycle, and document processing.
 
 ### Lint
 
@@ -358,7 +429,8 @@ src/inforag/
   config.py            # Settings (Pydantic BaseSettings + .env)
   dependencies.py      # Dependency injection
   exceptions.py        # Custom exceptions
-  vector_backends.py   # Vector DB backend registry
+  vector_backends.py   # Vector DB backend registry (backward compat)
+  storage_backends.py  # All 4 storage dimension registries
   db/                  # Database layer (SQLAlchemy 2.0 async)
     engine.py          # Connection management
     models.py          # ORM models
@@ -370,8 +442,8 @@ src/inforag/
   middleware/          # Request ID middleware
 tests/
   conftest.py          # Unit test fixtures (MockRAGService, MockKBManager)
-  test_*.py            # 17 unit test files (361 tests)
-  integration/         # 23 integration tests (real RAG + DB, mocked LLM)
+  test_*.py            # 19 unit test files (401 tests)
+  integration/         # 26 integration tests (real RAG + DB, mocked LLM)
 scripts/
   e2e_test.py          # 40-test E2E suite against live server
   pg_schema.sql        # PostgreSQL DDL

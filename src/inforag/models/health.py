@@ -48,3 +48,49 @@ class VectorBackendsResponse(BaseModel):
 
     current_backend: str = Field(..., description="Currently active backend class name.")
     backends: list[VectorBackendItem] = Field(default_factory=list, description="All supported backends.")
+
+
+# --- Storage backends (all 4 dimensions) ---
+
+
+class StorageBackendItem(BaseModel):
+    """A single storage backend option within a dimension."""
+
+    name: str = Field(..., description="Human-readable name.")
+    class_name: str = Field(..., description="LightRAG class name.")
+    is_local: bool = Field(..., description="File-based backend.")
+    is_active: bool = Field(default=False, description="Currently active.")
+    required_env_vars: list[str] = Field(
+        default_factory=list, description="Required env vars.",
+    )
+    env_vars_configured: dict[str, bool] = Field(
+        default_factory=dict, description="Env var status.",
+    )
+    description: str = Field(default="", description="Backend description.")
+
+
+class StorageDimension(BaseModel):
+    """Status of a single storage dimension."""
+
+    active: str = Field(..., description="Active backend class name.")
+    is_local: bool = Field(..., description="Active backend is file-based.")
+    backends: list[StorageBackendItem] = Field(
+        default_factory=list, description="Available backends.",
+    )
+
+
+class StorageBackendsResponse(BaseModel):
+    """All 4 LightRAG storage dimensions with scaling readiness."""
+
+    vector: StorageDimension = Field(..., description="Vector storage.")
+    graph: StorageDimension = Field(..., description="Graph storage.")
+    kv: StorageDimension = Field(..., description="Key-value storage.")
+    doc_status: StorageDimension = Field(
+        ..., description="Document status storage.",
+    )
+    all_remote: bool = Field(
+        ..., description="All backends are remote.",
+    )
+    scaling_ready: bool = Field(
+        ..., description="Safe for horizontal scaling.",
+    )

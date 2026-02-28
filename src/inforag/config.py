@@ -34,8 +34,11 @@ class Settings(BaseSettings):
     # Database
     database_url: str = "sqlite+aiosqlite:///./inforag.db"
 
-    # Vector Storage Backend
+    # Storage Backends (all 4 passed to LightRAG)
     vector_storage: str = "NanoVectorDBStorage"
+    graph_storage: str = "NetworkXStorage"
+    kv_storage: str = "JsonKVStorage"
+    doc_status_storage: str = "JsonDocStatusStorage"
 
     # Storage
     working_dir: str = "./rag_storage"

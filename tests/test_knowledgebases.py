@@ -769,6 +769,8 @@ class TestKBDocumentSort:
         assert docs[1]["filename"] == "zebra.pdf"
 
     def test_sort_default_is_created_at_desc(self, db_kb_client, sample_pdf_bytes):
+        import time
+
         resp = db_kb_client.post("/api/v1/knowledgebases", json={"name": "SortDef KB"})
         kb_id = resp.json()["id"]
 
@@ -776,6 +778,7 @@ class TestKBDocumentSort:
             f"/api/v1/knowledgebases/{kb_id}/documents",
             files={"file": ("first.pdf", sample_pdf_bytes, "application/pdf")},
         )
+        time.sleep(0.05)  # Ensure distinct created_at timestamps
         db_kb_client.post(
             f"/api/v1/knowledgebases/{kb_id}/documents",
             files={"file": ("second.pdf", sample_pdf_bytes, "application/pdf")},
@@ -1215,3 +1218,53 @@ class TestKBQueryWithMetadataFilters:
         data = resp.json()
         assert "metadata" in data
         assert data["metadata"]["metadata_filters_applied"] == 1
+
+
+# ── UUID-based ID Generation ───────────────────────────────────
+
+
+class TestUUIDBasedIdGeneration:
+    """Verify UUID-based ID generation is multi-pod safe."""
+
+    def test_kb_id_has_correct_prefix(self, kb_client):
+        resp = kb_client.post(
+            "/api/v1/knowledgebases",
+            json={"name": "ID Test KB", "description": "test"},
+        )
+        assert resp.status_code == 201
+        assert resp.json()["id"].startswith("kb-")
+
+    def test_kb_id_length_is_consistent(self, kb_client):
+        resp = kb_client.post(
+            "/api/v1/knowledgebases",
+            json={"name": "ID Length KB", "description": "test"},
+        )
+        kb_id = resp.json()["id"]
+        # "kb-" + 12 hex chars = 15
+        assert len(kb_id) == 15
+
+    def test_two_kbs_get_different_ids(self, kb_client):
+        resp1 = kb_client.post(
+            "/api/v1/knowledgebases",
+            json={"name": "KB One", "description": "test"},
+        )
+        resp2 = kb_client.post(
+            "/api/v1/knowledgebases",
+            json={"name": "KB Two", "description": "test"},
+        )
+        assert resp1.json()["id"] != resp2.json()["id"]
+
+    def test_doc_id_has_correct_prefix(self, kb_client):
+        # Create KB first
+        kb_resp = kb_client.post(
+            "/api/v1/knowledgebases",
+            json={"name": "Doc ID KB"},
+        )
+        kb_id = kb_resp.json()["id"]
+        # Upload document
+        resp = kb_client.post(
+            f"/api/v1/knowledgebases/{kb_id}/documents",
+            files={"file": ("test.txt", b"hello world", "text/plain")},
+        )
+        assert resp.status_code == 201
+        assert resp.json()["id"].startswith("doc-")

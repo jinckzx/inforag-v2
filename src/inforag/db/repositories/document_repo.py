@@ -3,7 +3,8 @@
 from datetime import datetime, timezone
 from typing import Optional
 
-from sqlalchemy import case, func, select, update as sa_update
+from sqlalchemy import case, func, select
+from sqlalchemy import update as sa_update
 
 from inforag.db.models import DocumentRow
 from inforag.db.repositories.base import BaseRepository
@@ -218,6 +219,22 @@ class DocumentRepository(BaseRepository):
         await self.session.delete(row)
         await self.session.flush()
         return True
+
+    async def claim_for_processing(self, doc_id: str, expected_status: str = "uploaded") -> int:
+        """Atomically claim a document for processing (distributed lock).
+
+        Sets status to 'processing' only if the current status matches
+        *expected_status*.  Returns the number of rows updated (0 or 1).
+        A return value of 0 means another pod already claimed this document.
+        """
+        stmt = (
+            sa_update(DocumentRow)
+            .where(DocumentRow.id == doc_id, DocumentRow.status == expected_status)
+            .values(status="processing", updated_at=datetime.now(timezone.utc))
+        )
+        result = await self.session.execute(stmt)
+        await self.session.flush()
+        return result.rowcount
 
     async def delete_by_kb(self, kb_id: str) -> int:
         """Delete all documents for a KB. Returns count deleted."""

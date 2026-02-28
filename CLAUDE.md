@@ -40,20 +40,51 @@ Init order in `main.py` lifespan: Database → RAGService → KBManager
 - Schema DDL: `scripts/pg_schema.sql`
 - No migrations — direct `create_tables()` from ORM models
 
-### Vector DB Backends
+### Storage Backends (4 Dimensions)
 
-Configurable via `VECTOR_STORAGE` env var. Registry: `src/inforag/vector_backends.py`
+LightRAG has 4 storage dimensions, all configurable via env vars. Registry: `src/inforag/storage_backends.py` (vector-only compat: `src/inforag/vector_backends.py`).
 
-| Backend | Class Name | Native Metadata Filter |
-|---------|-----------|----------------------|
-| NanoVectorDB (default) | `NanoVectorDBStorage` | No |
-| FAISS | `FaissVectorDBStorage` | No |
-| PostgreSQL/pgvector | `PGVectorStorage` | Yes |
-| Milvus | `MilvusVectorDBStorage` | Yes |
-| Qdrant | `QdrantVectorDBStorage` | Yes |
-| MongoDB Atlas | `MongoVectorDBStorage` | Yes |
+All 4 are passed to LightRAG via `lightrag_kwargs` in both `rag_service.py` and `kb_manager.py`. LightRAG reads backend-specific connection env vars (e.g., `NEO4J_URI`, `POSTGRES_USER`) directly from the environment.
 
-Passed to LightRAG via `lightrag_kwargs={"vector_storage": settings.vector_storage}` in both `rag_service.py` and `kb_manager.py`.
+**Vector Storage** (`VECTOR_STORAGE`):
+
+| Backend | Class Name | Local? | Native Metadata Filter |
+|---------|-----------|--------|----------------------|
+| NanoVectorDB (default) | `NanoVectorDBStorage` | Yes | No |
+| FAISS | `FaissVectorDBStorage` | Yes | No |
+| PostgreSQL/pgvector | `PGVectorStorage` | No | Yes |
+| Milvus | `MilvusVectorDBStorage` | No | Yes |
+| Qdrant | `QdrantVectorDBStorage` | No | Yes |
+| MongoDB Atlas | `MongoVectorDBStorage` | No | Yes |
+
+**Graph Storage** (`GRAPH_STORAGE`):
+
+| Backend | Class Name | Local? | Required Env Vars |
+|---------|-----------|--------|-------------------|
+| NetworkX (default) | `NetworkXStorage` | Yes | _(none)_ |
+| Neo4j | `Neo4JStorage` | No | `NEO4J_URI`, `NEO4J_USERNAME`, `NEO4J_PASSWORD` |
+| PostgreSQL | `PGGraphStorage` | No | `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DATABASE` |
+| MongoDB | `MongoGraphStorage` | No | `MONGO_URI`, `MONGO_DATABASE` |
+
+**KV Storage** (`KV_STORAGE`):
+
+| Backend | Class Name | Local? | Required Env Vars |
+|---------|-----------|--------|-------------------|
+| JSON Files (default) | `JsonKVStorage` | Yes | _(none)_ |
+| PostgreSQL | `PGKVStorage` | No | `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DATABASE` |
+| MongoDB | `MongoKVStorage` | No | `MONGO_URI`, `MONGO_DATABASE` |
+| Redis | `RedisKVStorage` | No | `REDIS_URI` |
+
+**Doc Status Storage** (`DOC_STATUS_STORAGE`):
+
+| Backend | Class Name | Local? | Required Env Vars |
+|---------|-----------|--------|-------------------|
+| JSON File (default) | `JsonDocStatusStorage` | Yes | _(none)_ |
+| PostgreSQL | `PGDocStatusStorage` | No | `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DATABASE` |
+| MongoDB | `MongoDocStatusStorage` | No | `MONGO_URI`, `MONGO_DATABASE` |
+| Redis | `RedisDocStatusStorage` | No | `REDIS_URI` |
+
+**Scaling readiness:** `GET /api/v1/config/storage-backends` returns `scaling_ready: true` when ALL 4 dimensions use remote (non-local) backends. For horizontal scaling, all backends must be remote so that pods don't rely on local filesystem state.
 
 ### Per-KB Isolation
 
@@ -82,28 +113,58 @@ ignoring any `doc_parser` attribute override. Our approach parses externally
 with HybridParser, then feeds pre-parsed content directly into RAGAnything's
 multimodal chunking + insertion pipeline.
 
-### Document Parsing — HybridParser
+### Document Parsing — Three-Tier Architecture
 
-`src/inforag/parser/hybrid_parser.py` — Routes files to the best parser by extension.
+InfoRAG uses a three-tier parser system controlled by the `PARSER` env var. `HybridParser` in `src/inforag/parser/hybrid_parser.py` orchestrates all three tiers.
 
-**Routing logic:**
+**Parser Modes (`PARSER` env var):**
 
-| File Types | Processing | Engine |
-|------------|-----------|--------|
+| Value | Behavior |
+|-------|----------|
+| `auto` (default) | Try advanced parser first; fall back to simple if available; fail with install hint |
+| `simple` | Always use SimpleParser for PDF/Office (fast, lightweight, text-only) |
+| `advanced` | Always use PaddleOCR+Docling (fails if not installed) |
+| `hybrid` | Backward-compat alias → treated as `advanced` |
+
+**Three Install Tiers:**
+
+```
+pip install -e .                    → text files only (.txt, .md, .csv)
+pip install -e ".[simple]"          → + PDF/DOCX/PPTX/XLSX text extraction (~2MB libs)
+pip install -e ".[paddle,docling]"  → + OCR, layout analysis, tables, formulas (~1GB+)
+```
+
+**Routing logic (advanced mode):**
+
+| File Types | Parser | Engine |
+|------------|--------|--------|
 | `.txt`, `.md`, `.csv` | Direct text insert | No parser needed (fast path) |
 | `.pdf` | PPStructureV3Parser | PaddleOCR PP-StructureV3 |
 | Images (`.png`, `.jpg`, `.jpeg`, `.bmp`, `.tiff`) | PPStructureV3Parser | PaddleOCR PP-StructureV3 |
 | Office (`.doc`, `.docx`, `.ppt`, `.pptx`, `.xls`, `.xlsx`) | DoclingParser | Docling |
 | HTML (`.html`, `.htm`, `.xhtml`) | DoclingParser | Docling |
 
+**Routing logic (simple mode):**
+
+| File Types | Parser | Library |
+|------------|--------|---------|
+| `.pdf` | SimpleParser | pdfplumber (text + tables as markdown) or pypdf fallback (text-only) |
+| `.docx` | SimpleParser | python-docx |
+| `.pptx` | SimpleParser | python-pptx |
+| `.xlsx` | SimpleParser | openpyxl |
+| Images, `.doc`, `.html` | _(not supported)_ | Raises `ParserNotAvailableError` with install hint |
+
+**Auto mode fallback:** For `.pdf`, `.docx`, `.pptx`, `.xlsx` — tries advanced first, falls back to simple if advanced parser not installed. Images, legacy binary formats (`.doc`, `.ppt`, `.xls`), and HTML have no simple fallback and require the advanced parser.
+
 **Key classes:**
-- `HybridParser(Parser)` — Main entry point. Extends RAGAnything's `Parser` base class. Lazy-initializes both sub-parsers on first use.
+- `HybridParser(Parser)` — Main entry point. Extends RAGAnything's `Parser` base class. Constructor takes `mode` param (`auto`/`simple`/`advanced`). Lazy-initializes sub-parsers on first use via guarded imports.
+- `SimpleParser(Parser)` — Lightweight text/table extraction using pdfplumber (PDF text + tables as markdown), pypdf (PDF text-only fallback), python-docx, python-pptx, openpyxl. Guarded imports — each library optional. Returns same `list[dict]` format as advanced parsers. PDF tables are converted to markdown format. Table regions are excluded from text extraction to avoid duplication.
 - `PPStructureV3Parser(Parser)` — Wraps PaddleOCR's `paddlex.create_pipeline("PP-StructureV3")`. Provides layout detection (20 categories), table recognition (SLANeXt), formula recognition (PP-FormulaNet), chart-to-table (PP-Chart2Table), reading order recovery, and markdown/JSON output. Handles PP-StructureV3 V2 result format (`parsing_res_list` with `block_label`/`block_content` fields).
 - `DoclingParser` — From `raganything.parser`. Handles Office docs and HTML natively.
 
-**Initialization:** Both sub-parsers use lazy init (`@property` with `_paddle`/`_docling` backing fields). Pipelines are heavy — initialized once on first parse call, then reused.
+**Initialization:** All sub-parsers use guarded imports (try/except at module level storing class or None) and lazy init (`@property` with backing fields). Unavailable parsers raise `ParserNotAvailableError` with install hints. Pipelines are heavy — initialized once on first parse call, then reused.
 
-**Config:** `PARSER=hybrid` in `.env`. Status endpoint: `GET /api/v1/config/parsers`. Install: `pip install -e ".[paddle]"` for PaddleOCR, `pip install -e ".[docling]"` for Docling. Either or both can be installed — `check_installation()` returns True if at least one is available.
+**Config:** `PARSER=auto` in `.env` (default). Status endpoint: `GET /api/v1/config/parsers`. Install tiers shown above. `check_installation()` varies by mode: `auto` returns True if any parser available, `simple` checks simple libs, `advanced` checks PaddleOCR/Docling.
 
 **PaddlePaddle version:** On Windows CPU, use PaddlePaddle 3.1.0 (3.0.0 missing `fused_rms_norm_ext`, 3.3.0 has OneDNN/PIR incompatibility).
 
@@ -111,11 +172,16 @@ multimodal chunking + insertion pipeline.
 
 ## Key Patterns
 
-### ID Generation
-- KB: `kb-{sha256[:12]}` from `"kb:{name}:{timestamp}:{counter}"`
-- Document: `doc-{sha256[:12]}`
-- Batch: `batch-{sha256[:12]}`
-- Metadata field: `mf-{sha256[:12]}`
+### ID Generation (UUID-based, multi-pod safe)
+- KB: `kb-{uuid4_hex[:12]}`
+- Document: `doc-{uuid4_hex[:12]}`
+- Batch: `batch-{uuid4_hex[:12]}`
+- Metadata field: `mf-{uuid4_hex[:12]}`
+
+Uses `uuid.uuid4()` for globally unique IDs — no per-process counter, safe across multiple pods.
+
+### Distributed Document Lock
+`document_repo.claim_for_processing(doc_id, expected_status)` — Atomic SQL UPDATE that sets status to `"processing"` only if current status matches `expected_status`. Returns row count (0 = already claimed by another pod). Used in `kb_manager.process_document()` to prevent duplicate processing across pods.
 
 ### Error Handling
 `src/inforag/exceptions.py` — All inherit from `InfoRAGError(code, message, status_code)`:
@@ -139,16 +205,17 @@ multimodal chunking + insertion pipeline.
 - Filtering: AND-based intersection, operators: eq, ne, gt, lt, gte, lte, contains
 - Repository: `src/inforag/db/repositories/metadata_repo.py`
 
-## API Endpoints (54 total)
+## API Endpoints (55 total)
 
 All under `/api/v1` prefix.
 
-### Health & Config (5)
+### Health & Config (6)
 - `GET /health` — Liveness check
 - `GET /health/ready` — Readiness probe (503 if not ready)
 - `GET /config` — System configuration (no secrets)
 - `GET /config/parsers` — Parser installation & routing
 - `GET /config/vector-backends` — Vector DB backend list
+- `GET /config/storage-backends` — All 4 storage dimensions + scaling readiness
 
 ### Global Documents (8)
 - `POST /documents` — Upload file
@@ -223,9 +290,9 @@ All under `/api/v1` prefix.
 
 ## Testing
 
-332 tests total. Run: `python -m pytest tests/ -v`
+427 tests total. Run: `python -m pytest tests/ -v`
 
-### Unit Tests (309 tests, 15 files)
+### Unit Tests (401 tests, 19 files)
 
 Key fixtures in `tests/conftest.py`:
 - `MockRAGService` — Mocks LightRAG, graph, doc_status
@@ -237,7 +304,7 @@ KB tests in `tests/test_knowledgebases.py`:
 - `kb_client` — TestClient with MockKBManager (in-memory, no DB)
 - `db_kb_client` — TestClient with real SQLite DB (for metadata tests)
 
-### Integration Tests (23 tests, `tests/integration/`)
+### Integration Tests (26 tests, `tests/integration/`)
 
 Real RAG + DB instances with mocked LLM/embedding. Session-scoped event loop
 (required because LightRAG's global singleton lock managers bind to the first loop).
@@ -245,7 +312,7 @@ Real RAG + DB instances with mocked LLM/embedding. Session-scoped event loop
 - `test_rag_initialization.py` — RAG init, parser bypass, LightRAG kwargs
 - `test_kb_lifecycle.py` — KB CRUD, insert text, query modes, delete
 - `test_metadata_query.py` — Metadata-filtered queries
-- `test_db_integration.py` — DB persistence, document CRUD, batch upload
+- `test_db_integration.py` — DB persistence, document CRUD, batch upload, distributed locking
 
 Run integration only: `python -m pytest tests/integration/ -v`
 Skip integration: `python -m pytest tests/ -m "not integration" -v`
@@ -267,7 +334,8 @@ src/inforag/
   config.py                # Settings(BaseSettings) with .env
   dependencies.py          # DI singletons
   exceptions.py            # Custom exceptions + handlers
-  vector_backends.py       # Vector DB registry
+  vector_backends.py       # Vector DB registry (backward compat)
+  storage_backends.py      # All 4 storage dimension registries
   db/
     engine.py              # Database class (connect, create_tables)
     models.py              # ORM: KnowledgebaseRow, DocumentRow, BatchRow, etc.
@@ -288,14 +356,16 @@ src/inforag/
     rag_service.py         # Global RAGService singleton
     kb_manager.py          # KBInstance + KnowledgebaseManager
   parser/
-    hybrid_parser.py       # Routes by file type
+    __init__.py            # Exports HybridParser, SimpleParser
+    hybrid_parser.py       # Routes by file type + mode (auto/simple/advanced)
+    simple_parser.py       # Lightweight text extraction (pypdf, docx, pptx, xlsx)
     ppstructure_parser.py  # PaddleOCR PP-StructureV3
   middleware/
     request_id.py          # X-Request-ID header
 
 tests/
   conftest.py              # MockRAGService, MockKBManager fixtures
-  test_*.py                # 15 unit test files (309 tests)
+  test_*.py                # 19 unit test files (401 tests)
   integration/
     conftest.py            # Session-scoped event loop, mock LLM/embed
     test_rag_initialization.py

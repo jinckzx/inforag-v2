@@ -1,9 +1,9 @@
 """Core RAG service — singleton wrapping RAGAnything with HybridParser."""
 
 import asyncio
-import hashlib
 import logging
 import time
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
@@ -61,6 +61,9 @@ class RAGService:
             config=config,
             lightrag_kwargs={
                 "vector_storage": self.settings.vector_storage,
+                "graph_storage": self.settings.graph_storage,
+                "kv_storage": self.settings.kv_storage,
+                "doc_status_storage": self.settings.doc_status_storage,
                 "llm_model_name": self.settings.llm_model,
                 "llm_model_kwargs": {
                     "api_key": self.settings.llm_api_key,
@@ -116,9 +119,8 @@ class RAGService:
     # --- Document Operations ---
 
     def generate_doc_id(self, filename: str) -> str:
-        """Generate a deterministic document ID from filename + timestamp."""
-        content = f"{filename}:{time.time()}"
-        return f"doc-{hashlib.sha256(content.encode()).hexdigest()[:12]}"
+        """Generate a globally unique document ID (multi-pod safe)."""
+        return f"doc-{uuid.uuid4().hex[:12]}"
 
     async def save_upload(self, filename: str, content: bytes) -> dict[str, Any]:
         """Save an uploaded file to disk and return metadata."""
@@ -399,6 +401,10 @@ class RAGService:
             "vision_model": self.settings.vision_model,
             "embedding_model": self.settings.embedding_model,
             "embedding_dimensions": self.settings.embedding_dimensions,
+            "vector_storage": self.settings.vector_storage,
+            "graph_storage": self.settings.graph_storage,
+            "kv_storage": self.settings.kv_storage,
+            "doc_status_storage": self.settings.doc_status_storage,
         }
         if self.rag and hasattr(self.rag, "doc_parser"):
             parser = self.rag.doc_parser

@@ -5,10 +5,9 @@ KBInstance objects are cached in memory for RAGAnything runtime access.
 """
 
 import asyncio
-import hashlib
 import logging
 import shutil
-import time
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
@@ -97,7 +96,6 @@ class KnowledgebaseManager:
         self._kbs: dict[str, KBInstance] = {}
         self._shared_parser: Optional[Any] = None
         self._lock = asyncio.Lock()
-        self._id_counter = 0
         # In-memory fallback for when no DB is available (tests, legacy mode)
         self._mem_batches: dict[str, dict[str, Any]] = {}
 
@@ -157,27 +155,24 @@ class KnowledgebaseManager:
                     logger.warning("Error finalizing KB %s: %s", kb_id, e)
             kb._initialized = False
 
-    # --- ID generation ---
+    # --- ID generation (UUID-based for multi-pod safety) ---
 
-    def _next_id(self) -> int:
-        self._id_counter += 1
-        return self._id_counter
+    @staticmethod
+    def _generate_id(prefix: str) -> str:
+        """Generate a globally unique ID safe for multi-pod deployment."""
+        return f"{prefix}-{uuid.uuid4().hex[:12]}"
 
     def _generate_kb_id(self, name: str) -> str:
-        content = f"{name}:{time.time()}:{self._next_id()}"
-        return f"kb-{hashlib.sha256(content.encode()).hexdigest()[:12]}"
+        return self._generate_id("kb")
 
     def _generate_doc_id(self, filename: str) -> str:
-        content = f"{filename}:{time.time()}:{self._next_id()}"
-        return f"doc-{hashlib.sha256(content.encode()).hexdigest()[:12]}"
+        return self._generate_id("doc")
 
     def _generate_batch_id(self) -> str:
-        content = f"batch:{time.time()}:{self._next_id()}"
-        return f"batch-{hashlib.sha256(content.encode()).hexdigest()[:12]}"
+        return self._generate_id("batch")
 
     def _generate_field_id(self, name: str) -> str:
-        content = f"field:{name}:{time.time()}:{self._next_id()}"
-        return f"mf-{hashlib.sha256(content.encode()).hexdigest()[:12]}"
+        return self._generate_id("mf")
 
     # --- RAG initialization ---
 
@@ -211,6 +206,9 @@ class KnowledgebaseManager:
                 config=config,
                 lightrag_kwargs={
                     "vector_storage": self.settings.vector_storage,
+                    "graph_storage": self.settings.graph_storage,
+                    "kv_storage": self.settings.kv_storage,
+                    "doc_status_storage": self.settings.doc_status_storage,
                     "llm_model_name": self.settings.llm_model,
                     "llm_model_kwargs": {
                         "api_key": self.settings.llm_api_key,
@@ -402,12 +400,20 @@ class KnowledgebaseManager:
         """
         await self._ensure_rag_initialized(kb)
 
-        # Update status to processing in DB
+        # Atomically claim the document for processing (distributed lock).
+        # If another pod already claimed it, skip processing silently.
         if self._db is not None:
             async with self._get_session() as session:
                 repo = DocumentRepository(session)
-                await repo.update_status(doc_id, "processing")
+                rows_updated = await repo.claim_for_processing(doc_id, expected_status="uploaded")
                 await session.commit()
+            if rows_updated == 0:
+                logger.info(
+                    "KB %s: document %s already claimed by another worker, skipping",
+                    kb.kb_id, doc_id,
+                )
+                kb._processing_tasks.pop(doc_id, None)
+                return
 
         try:
             logger.info("KB %s: processing document %s", kb.kb_id, doc_id)

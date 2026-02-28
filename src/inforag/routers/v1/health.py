@@ -10,6 +10,7 @@ from inforag.models.health import (
     HealthResponse,
     ParserInfoResponse,
     ReadinessResponse,
+    StorageBackendsResponse,
     VectorBackendsResponse,
 )
 from inforag.models.responses import error_responses
@@ -91,3 +92,21 @@ async def get_vector_backends(rag: RAGService = Depends(get_rag_service)):
             "description": info.description,
         })
     return {"current_backend": current, "backends": backends}
+
+
+@router.get(
+    "/config/storage-backends",
+    summary="List all storage backends (vector, graph, KV, doc_status)",
+    response_model=StorageBackendsResponse,
+    responses=error_responses(500),
+)
+async def get_storage_backends(rag: RAGService = Depends(get_rag_service)):
+    """Return all 4 LightRAG storage dimensions with current selection and scaling readiness."""
+    from inforag.storage_backends import get_all_storage_info
+
+    return get_all_storage_info(
+        vector_storage=rag.settings.vector_storage,
+        graph_storage=rag.settings.graph_storage,
+        kv_storage=rag.settings.kv_storage,
+        doc_status_storage=rag.settings.doc_status_storage,
+    )
