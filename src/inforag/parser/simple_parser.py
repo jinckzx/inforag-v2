@@ -1,12 +1,13 @@
 """SimpleParser — lightweight text extraction using pure Python libraries.
 
-Extracts plain text from PDF, DOCX, PPTX, XLSX using:
-- pypdf   (PDF text extraction)
-- python-docx (DOCX paragraphs + table text)
-- python-pptx (PPTX slide text)
+Extracts text and tables from PDF, DOCX, PPTX, XLSX using:
+- pdfplumber (PDF text + table extraction with structure) — preferred
+- pypdf     (PDF text-only fallback if pdfplumber not installed)
+- python-docx (DOCX paragraphs + tables)
+- python-pptx (PPTX slide text + tables)
 - openpyxl (XLSX cell values)
 
-No layout analysis, OCR, formula recognition, or image extraction.
+No OCR, formula recognition, or image extraction.
 For documents that are primarily text, this is sufficient and avoids
 the heavy download of PaddleOCR or Docling.
 
@@ -28,6 +29,12 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 # Guarded imports — these may or may not be installed.
 # ---------------------------------------------------------------------------
+
+_pdfplumber = None
+try:
+    import pdfplumber as _pdfplumber
+except ImportError:
+    pass
 
 _pypdf = None
 try:
@@ -110,13 +117,95 @@ class SimpleParser(Parser):
         lang: Optional[str] = None,
         **kwargs,
     ) -> list[dict[str, Any]]:
-        """Extract text from PDF using pypdf."""
-        if _pypdf is None:
-            raise ParserNotAvailableError(
-                "simple/pdf",
-                'pypdf is required. Install with: pip install -e ".[simple]"',
+        """Extract text and tables from PDF.
+
+        Uses pdfplumber (preferred) for text + structured table extraction,
+        falling back to pypdf (text-only) if pdfplumber is not installed.
+        """
+        if _pdfplumber is not None:
+            return self._parse_pdf_pdfplumber(pdf_path)
+        if _pypdf is not None:
+            return self._parse_pdf_pypdf(pdf_path)
+
+        raise ParserNotAvailableError(
+            "simple/pdf",
+            "pdfplumber or pypdf is required. "
+            'Install with: pip install -e ".[simple]"',
+        )
+
+    # ---------------------------------------------------------------------------
+    # PDF backends
+    # ---------------------------------------------------------------------------
+
+    def _parse_pdf_pdfplumber(
+        self, pdf_path: Union[str, Path]
+    ) -> list[dict[str, Any]]:
+        """Extract text + tables from PDF using pdfplumber."""
+        pdf_path = Path(pdf_path)
+        if not pdf_path.exists():
+            raise FileNotFoundError(f"PDF file not found: {pdf_path}")
+
+        content_list: list[dict[str, Any]] = []
+
+        with _pdfplumber.open(str(pdf_path)) as pdf:
+            for page_idx, page in enumerate(pdf.pages):
+                # --- Tables ---------------------------------------------------
+                tables = page.extract_tables() or []
+                table_bboxes = []
+                if tables:
+                    # Remember table bounding boxes so we can exclude them
+                    # from the free-form text extraction.
+                    for tbl_obj in page.find_tables():
+                        table_bboxes.append(tbl_obj.bbox)
+
+                    for table in tables:
+                        md = self._table_to_markdown(table)
+                        if md:
+                            content_list.append({
+                                "type": "table",
+                                "table_body": md,
+                                "table_caption": [],
+                                "table_footnote": [],
+                                "img_path": "",
+                                "page_idx": page_idx,
+                            })
+
+                # --- Text (excluding table regions) ---------------------------
+                if table_bboxes:
+                    # Crop page to exclude table areas
+                    filtered_page = page
+                    for bbox in table_bboxes:
+                        # pdfplumber bbox: (x0, top, x1, bottom)
+                        filtered_page = filtered_page.filter(
+                            lambda obj, b=bbox: not (
+                                obj.get("x0", 0) >= b[0] - 1
+                                and obj.get("top", 0) >= b[1] - 1
+                                and obj.get("x1", 0) <= b[2] + 1
+                                and obj.get("bottom", 0) <= b[3] + 1
+                            )
+                        )
+                    text = filtered_page.extract_text()
+                else:
+                    text = page.extract_text()
+
+                if text and text.strip():
+                    content_list.append({
+                        "type": "text",
+                        "text": text.strip(),
+                        "page_idx": page_idx,
+                    })
+
+        if not content_list:
+            logger.warning(
+                "SimpleParser: no text extracted from %s "
+                "(may be a scanned/image-only PDF — use advanced parser for OCR)",
+                pdf_path,
             )
 
+        return content_list
+
+    def _parse_pdf_pypdf(self, pdf_path: Union[str, Path]) -> list[dict[str, Any]]:
+        """Extract text from PDF using pypdf (text-only, no table structure)."""
         pdf_path = Path(pdf_path)
         if not pdf_path.exists():
             raise FileNotFoundError(f"PDF file not found: {pdf_path}")
@@ -181,6 +270,7 @@ class SimpleParser(Parser):
     def check_installation(self) -> bool:
         """True if at least one extraction library is importable."""
         return any([
+            _pdfplumber is not None,
             _pypdf is not None,
             _docx is not None,
             _pptx is not None,
@@ -191,7 +281,7 @@ class SimpleParser(Parser):
         """True if the library for *ext* is available."""
         ext = ext.lower()
         if ext == ".pdf":
-            return _pypdf is not None
+            return _pdfplumber is not None or _pypdf is not None
         if ext == ".docx":
             return _docx is not None
         if ext == ".pptx":
@@ -202,6 +292,15 @@ class SimpleParser(Parser):
 
     def get_routing_info(self) -> dict[str, Any]:
         """Return parser status and routing info for the health endpoint."""
+        pdf_backend = (
+            "pdfplumber" if _pdfplumber is not None
+            else "pypdf" if _pypdf is not None
+            else None
+        )
+        capabilities = ["text_extraction"]
+        if _pdfplumber is not None:
+            capabilities.append("pdf_table_extraction")
+
         return {
             "parser": "simple",
             "simple_installed": self.check_installation(),
@@ -210,13 +309,14 @@ class SimpleParser(Parser):
                     "formats": sorted(self.SIMPLE_FORMATS),
                     "installed": self.check_installation(),
                     "install_command": 'pip install -e ".[simple]"',
-                    "capabilities": ["text_extraction"],
+                    "capabilities": capabilities,
                     "per_format": {
-                        ".pdf": _pypdf is not None,
+                        ".pdf": _pdfplumber is not None or _pypdf is not None,
                         ".docx": _docx is not None,
                         ".pptx": _pptx is not None,
                         ".xlsx": _openpyxl is not None,
                     },
+                    "pdf_backend": pdf_backend,
                 },
                 "text_direct": {
                     "formats": [".csv", ".md", ".txt"],
@@ -226,6 +326,45 @@ class SimpleParser(Parser):
                 },
             },
         }
+
+    # ---------------------------------------------------------------------------
+    # Private helpers
+    # ---------------------------------------------------------------------------
+
+    @staticmethod
+    def _table_to_markdown(table: list[list]) -> str:
+        """Convert a pdfplumber table (list of rows) to markdown."""
+        if not table:
+            return ""
+
+        # Clean cells: replace None with empty string, strip whitespace
+        cleaned = []
+        for row in table:
+            if row is None:
+                continue
+            cleaned.append([str(cell).strip() if cell else "" for cell in row])
+
+        if not cleaned:
+            return ""
+
+        # Determine column count from widest row
+        col_count = max(len(row) for row in cleaned)
+
+        # Pad rows to equal length
+        for row in cleaned:
+            while len(row) < col_count:
+                row.append("")
+
+        # Build markdown table
+        lines = []
+        # Header row
+        lines.append("| " + " | ".join(cleaned[0]) + " |")
+        lines.append("| " + " | ".join(["---"] * col_count) + " |")
+        # Data rows
+        for row in cleaned[1:]:
+            lines.append("| " + " | ".join(row) + " |")
+
+        return "\n".join(lines)
 
     # ---------------------------------------------------------------------------
     # Private extraction methods

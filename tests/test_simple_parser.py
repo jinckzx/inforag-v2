@@ -7,8 +7,8 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 
-class TestSimpleParserPDF:
-    """Test PDF text extraction via pypdf."""
+class TestSimpleParserPDFPdfplumber:
+    """Test PDF text + table extraction via pdfplumber (preferred backend)."""
 
     @pytest.fixture
     def simple_parser(self):
@@ -21,20 +21,164 @@ class TestSimpleParserPDF:
         writer = pypdf.PdfWriter()
         page = pypdf.PageObject.create_blank_page(width=200, height=200)
         writer.add_page(page)
-        # pypdf blank pages have no text, so we test the flow works
         pdf_path = tmp_path / "test.pdf"
         with open(pdf_path, "wb") as f:
             writer.write(f)
         result = simple_parser.parse_pdf(pdf_path)
-        # Blank page → empty list (no extractable text)
         assert isinstance(result, list)
 
     def test_parse_pdf_file_not_found(self, simple_parser):
         with pytest.raises(FileNotFoundError):
             simple_parser.parse_pdf("/nonexistent/file.pdf")
 
-    def test_parse_pdf_returns_content_list_format(self, simple_parser, tmp_path):
-        """Verify the output dict format with a mocked pypdf reader."""
+    def test_pdfplumber_text_extraction(self, simple_parser, tmp_path):
+        """Verify pdfplumber extracts text from PDF pages."""
+        from inforag.parser import simple_parser as sp_module
+
+        pytest.importorskip("pdfplumber")
+
+        mock_page1 = MagicMock()
+        mock_page1.extract_tables.return_value = []
+        mock_page1.find_tables.return_value = []
+        mock_page1.extract_text.return_value = "Hello page one."
+
+        mock_page2 = MagicMock()
+        mock_page2.extract_tables.return_value = []
+        mock_page2.find_tables.return_value = []
+        mock_page2.extract_text.return_value = "Second page."
+
+        mock_pdf = MagicMock()
+        mock_pdf.pages = [mock_page1, mock_page2]
+        mock_pdf.__enter__ = MagicMock(return_value=mock_pdf)
+        mock_pdf.__exit__ = MagicMock(return_value=False)
+
+        pdf_path = tmp_path / "test.pdf"
+        pdf_path.write_bytes(b"%PDF-1.4 fake")
+
+        with patch.object(sp_module, "_pdfplumber") as mock_plumber:
+            mock_plumber.open.return_value = mock_pdf
+            result = simple_parser.parse_pdf(pdf_path)
+
+        assert len(result) == 2
+        assert result[0] == {"type": "text", "text": "Hello page one.", "page_idx": 0}
+        assert result[1] == {"type": "text", "text": "Second page.", "page_idx": 1}
+
+    def test_pdfplumber_table_extraction(self, simple_parser, tmp_path):
+        """Verify pdfplumber extracts tables as markdown."""
+        from inforag.parser import simple_parser as sp_module
+
+        pytest.importorskip("pdfplumber")
+
+        table_data = [["Name", "Age"], ["Alice", "30"], ["Bob", "25"]]
+
+        mock_table_obj = MagicMock()
+        mock_table_obj.bbox = (50, 100, 300, 250)
+
+        mock_page = MagicMock()
+        mock_page.extract_tables.return_value = [table_data]
+        mock_page.find_tables.return_value = [mock_table_obj]
+        # Filtered page returns remaining text
+        mock_filtered = MagicMock()
+        mock_filtered.extract_text.return_value = "Some text outside table."
+        mock_page.filter.return_value = mock_filtered
+
+        mock_pdf = MagicMock()
+        mock_pdf.pages = [mock_page]
+        mock_pdf.__enter__ = MagicMock(return_value=mock_pdf)
+        mock_pdf.__exit__ = MagicMock(return_value=False)
+
+        pdf_path = tmp_path / "test.pdf"
+        pdf_path.write_bytes(b"%PDF-1.4 fake")
+
+        with patch.object(sp_module, "_pdfplumber") as mock_plumber:
+            mock_plumber.open.return_value = mock_pdf
+            result = simple_parser.parse_pdf(pdf_path)
+
+        # Should have table block + text block
+        table_blocks = [b for b in result if b["type"] == "table"]
+        text_blocks = [b for b in result if b["type"] == "text"]
+        assert len(table_blocks) == 1
+        assert "Alice" in table_blocks[0]["table_body"]
+        assert "| Name | Age |" in table_blocks[0]["table_body"]
+        assert "| --- | --- |" in table_blocks[0]["table_body"]
+        assert len(text_blocks) == 1
+        assert text_blocks[0]["text"] == "Some text outside table."
+
+    def test_pdfplumber_empty_page_skipped(self, simple_parser, tmp_path):
+        """Empty pages should be skipped."""
+        from inforag.parser import simple_parser as sp_module
+
+        pytest.importorskip("pdfplumber")
+
+        mock_page = MagicMock()
+        mock_page.extract_tables.return_value = []
+        mock_page.find_tables.return_value = []
+        mock_page.extract_text.return_value = ""
+
+        mock_page2 = MagicMock()
+        mock_page2.extract_tables.return_value = []
+        mock_page2.find_tables.return_value = []
+        mock_page2.extract_text.return_value = "Has text"
+
+        mock_pdf = MagicMock()
+        mock_pdf.pages = [mock_page, mock_page2]
+        mock_pdf.__enter__ = MagicMock(return_value=mock_pdf)
+        mock_pdf.__exit__ = MagicMock(return_value=False)
+
+        pdf_path = tmp_path / "test.pdf"
+        pdf_path.write_bytes(b"%PDF-1.4 fake")
+
+        with patch.object(sp_module, "_pdfplumber") as mock_plumber:
+            mock_plumber.open.return_value = mock_pdf
+            result = simple_parser.parse_pdf(pdf_path)
+
+        assert len(result) == 1
+        assert result[0]["page_idx"] == 1
+
+    def test_pdfplumber_table_only_page(self, simple_parser, tmp_path):
+        """Page with table but no remaining text should still produce a table block."""
+        from inforag.parser import simple_parser as sp_module
+
+        pytest.importorskip("pdfplumber")
+
+        table_data = [["Col1", "Col2"], ["A", "B"]]
+        mock_table_obj = MagicMock()
+        mock_table_obj.bbox = (0, 0, 500, 500)
+
+        mock_page = MagicMock()
+        mock_page.extract_tables.return_value = [table_data]
+        mock_page.find_tables.return_value = [mock_table_obj]
+        mock_filtered = MagicMock()
+        mock_filtered.extract_text.return_value = ""
+        mock_page.filter.return_value = mock_filtered
+
+        mock_pdf = MagicMock()
+        mock_pdf.pages = [mock_page]
+        mock_pdf.__enter__ = MagicMock(return_value=mock_pdf)
+        mock_pdf.__exit__ = MagicMock(return_value=False)
+
+        pdf_path = tmp_path / "test.pdf"
+        pdf_path.write_bytes(b"%PDF-1.4 fake")
+
+        with patch.object(sp_module, "_pdfplumber") as mock_plumber:
+            mock_plumber.open.return_value = mock_pdf
+            result = simple_parser.parse_pdf(pdf_path)
+
+        assert len(result) == 1
+        assert result[0]["type"] == "table"
+        assert "Col1" in result[0]["table_body"]
+
+
+class TestSimpleParserPDFPypdfFallback:
+    """Test PDF text extraction via pypdf fallback (when pdfplumber unavailable)."""
+
+    @pytest.fixture
+    def simple_parser(self):
+        from inforag.parser.simple_parser import SimpleParser
+        return SimpleParser()
+
+    def test_pypdf_fallback_text_extraction(self, simple_parser, tmp_path):
+        """Verify pypdf fallback extracts text when pdfplumber is unavailable."""
         from inforag.parser import simple_parser as sp_module
 
         mock_page = MagicMock()
@@ -48,7 +192,8 @@ class TestSimpleParserPDF:
         pdf_path = tmp_path / "test.pdf"
         pdf_path.write_bytes(b"%PDF-1.4 fake")
 
-        with patch.object(sp_module, "_pypdf") as mock_pypdf:
+        with patch.object(sp_module, "_pdfplumber", None), \
+             patch.object(sp_module, "_pypdf") as mock_pypdf:
             mock_pypdf.PdfReader.return_value = mock_reader
             result = simple_parser.parse_pdf(pdf_path)
 
@@ -56,7 +201,7 @@ class TestSimpleParserPDF:
         assert result[0] == {"type": "text", "text": "Hello world page one.", "page_idx": 0}
         assert result[1] == {"type": "text", "text": "Second page content.", "page_idx": 1}
 
-    def test_parse_pdf_empty_pages_skipped(self, simple_parser, tmp_path):
+    def test_pypdf_fallback_empty_pages_skipped(self, simple_parser, tmp_path):
         from inforag.parser import simple_parser as sp_module
 
         mock_page = MagicMock()
@@ -70,12 +215,65 @@ class TestSimpleParserPDF:
         pdf_path = tmp_path / "test.pdf"
         pdf_path.write_bytes(b"%PDF-1.4 fake")
 
-        with patch.object(sp_module, "_pypdf") as mock_pypdf:
+        with patch.object(sp_module, "_pdfplumber", None), \
+             patch.object(sp_module, "_pypdf") as mock_pypdf:
             mock_pypdf.PdfReader.return_value = mock_reader
             result = simple_parser.parse_pdf(pdf_path)
 
         assert len(result) == 1
         assert result[0]["page_idx"] == 1
+
+    def test_no_pdf_lib_raises(self, simple_parser, tmp_path):
+        """If neither pdfplumber nor pypdf is available, raise error."""
+        from inforag.exceptions import ParserNotAvailableError
+        from inforag.parser import simple_parser as sp_module
+
+        with patch.object(sp_module, "_pdfplumber", None), \
+             patch.object(sp_module, "_pypdf", None):
+            with pytest.raises(ParserNotAvailableError, match="pdfplumber or pypdf"):
+                simple_parser.parse_pdf("/some/file.pdf")
+
+
+class TestTableToMarkdown:
+    """Test the _table_to_markdown helper."""
+
+    @pytest.fixture
+    def simple_parser(self):
+        from inforag.parser.simple_parser import SimpleParser
+        return SimpleParser()
+
+    def test_basic_table(self, simple_parser):
+        table = [["Name", "Age"], ["Alice", "30"], ["Bob", "25"]]
+        md = simple_parser._table_to_markdown(table)
+        assert "| Name | Age |" in md
+        assert "| --- | --- |" in md
+        assert "| Alice | 30 |" in md
+        assert "| Bob | 25 |" in md
+
+    def test_none_cells(self, simple_parser):
+        table = [["A", None], [None, "B"]]
+        md = simple_parser._table_to_markdown(table)
+        assert "| A |  |" in md
+        assert "|  | B |" in md
+
+    def test_empty_table(self, simple_parser):
+        assert simple_parser._table_to_markdown([]) == ""
+        assert simple_parser._table_to_markdown(None) == ""
+
+    def test_single_row(self, simple_parser):
+        table = [["Header1", "Header2"]]
+        md = simple_parser._table_to_markdown(table)
+        assert "| Header1 | Header2 |" in md
+        assert "| --- | --- |" in md
+
+    def test_uneven_rows(self, simple_parser):
+        """Rows with different column counts get padded."""
+        table = [["A", "B", "C"], ["X", "Y"]]
+        md = simple_parser._table_to_markdown(table)
+        lines = md.strip().split("\n")
+        assert len(lines) == 3  # header + separator + 1 data row
+        # Data row should be padded to 3 columns
+        assert lines[2].count("|") == 4  # | X | Y |  |
 
 
 class TestSimpleParserDOCX:
@@ -242,15 +440,32 @@ class TestSimpleParserRouting:
 
     def test_routes_pdf(self, simple_parser, tmp_path):
         from inforag.parser import simple_parser as sp_module
-        mock_reader = MagicMock()
-        mock_reader.pages = []
+
         pdf_path = tmp_path / "test.pdf"
         pdf_path.write_bytes(b"%PDF-1.4 fake")
 
-        with patch.object(sp_module, "_pypdf") as mock_pypdf:
-            mock_pypdf.PdfReader.return_value = mock_reader
-            result = simple_parser.parse_document(pdf_path)
-            mock_pypdf.PdfReader.assert_called_once()
+        # Mock whichever PDF backend is available
+        if sp_module._pdfplumber is not None:
+            mock_pdf = MagicMock()
+            mock_page = MagicMock()
+            mock_page.extract_tables.return_value = []
+            mock_page.find_tables.return_value = []
+            mock_page.extract_text.return_value = ""
+            mock_pdf.pages = [mock_page]
+            mock_pdf.__enter__ = MagicMock(return_value=mock_pdf)
+            mock_pdf.__exit__ = MagicMock(return_value=False)
+
+            with patch.object(sp_module, "_pdfplumber") as mock_plumber:
+                mock_plumber.open.return_value = mock_pdf
+                simple_parser.parse_document(pdf_path)
+                mock_plumber.open.assert_called_once()
+        else:
+            mock_reader = MagicMock()
+            mock_reader.pages = []
+            with patch.object(sp_module, "_pypdf") as mock_pypdf:
+                mock_pypdf.PdfReader.return_value = mock_reader
+                simple_parser.parse_document(pdf_path)
+                mock_pypdf.PdfReader.assert_called_once()
 
     def test_routes_docx(self, simple_parser, tmp_path):
         docx_mod = pytest.importorskip("docx")
@@ -291,7 +506,7 @@ class TestSimpleParserInstallation:
 
     def test_can_handle_pdf(self, simple_parser):
         from inforag.parser import simple_parser as sp_module
-        if sp_module._pypdf is not None:
+        if sp_module._pdfplumber is not None or sp_module._pypdf is not None:
             assert simple_parser.can_handle(".pdf") is True
         else:
             assert simple_parser.can_handle(".pdf") is False
@@ -308,3 +523,13 @@ class TestSimpleParserInstallation:
         assert ".pdf" in info["routing"]["simple"]["formats"]
         assert ".docx" in info["routing"]["simple"]["formats"]
         assert "text_direct" in info["routing"]
+        assert "pdf_backend" in info["routing"]["simple"]
+
+    def test_routing_info_pdfplumber_capabilities(self, simple_parser):
+        from inforag.parser import simple_parser as sp_module
+        info = simple_parser.get_routing_info()
+        if sp_module._pdfplumber is not None:
+            assert "pdf_table_extraction" in info["routing"]["simple"]["capabilities"]
+            assert info["routing"]["simple"]["pdf_backend"] == "pdfplumber"
+        else:
+            assert "pdf_table_extraction" not in info["routing"]["simple"]["capabilities"]

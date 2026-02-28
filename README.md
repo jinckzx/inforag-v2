@@ -141,7 +141,7 @@ pip install -e ".[paddle,docling]"  # + OCR, layout analysis, tables, formulas (
 | File Types | Simple Parser | Advanced Parser |
 |------------|--------------|-----------------|
 | Text (TXT, MD, CSV) | Direct insert (no parser) | Direct insert (no parser) |
-| PDF | pypdf (text extraction) | PaddleOCR PP-StructureV3 (OCR, layout, tables, formulas) |
+| PDF | pdfplumber (text + tables as markdown) | PaddleOCR PP-StructureV3 (OCR, layout, tables, formulas) |
 | DOCX | python-docx (paragraphs + tables) | Docling (full layout analysis) |
 | PPTX | python-pptx (slide text + tables) | Docling |
 | XLSX | openpyxl (sheets as tables) | Docling |
@@ -329,7 +329,7 @@ Install driver: `pip install -e ".[pg]"`
 ```bash
 pip install -e ".[dev]"
 
-# All tests (373 total: 350 unit + 23 integration)
+# All tests (384 total: 361 unit + 23 integration)
 python -m pytest tests/ -v
 
 # Unit tests only (fast, no real RAG init)
@@ -342,7 +342,7 @@ python -m pytest tests/integration/ -v
 python scripts/e2e_test.py
 ```
 
-373 tests covering all endpoints, DB operations, metadata, vector backends, auth, parsers (simple + advanced + auto modes), RAG initialization, KB lifecycle, and document processing.
+384 tests covering all endpoints, DB operations, metadata, vector backends, auth, parsers (pdfplumber tables, pypdf fallback, simple + advanced + auto modes), RAG initialization, KB lifecycle, and document processing.
 
 ### Lint
 
@@ -370,7 +370,7 @@ src/inforag/
   middleware/          # Request ID middleware
 tests/
   conftest.py          # Unit test fixtures (MockRAGService, MockKBManager)
-  test_*.py            # 17 unit test files (350 tests)
+  test_*.py            # 17 unit test files (361 tests)
   integration/         # 23 integration tests (real RAG + DB, mocked LLM)
 scripts/
   e2e_test.py          # 40-test E2E suite against live server
