@@ -23,9 +23,10 @@ class ReadinessResponse(BaseModel):
 class ParserInfoResponse(BaseModel):
     """Parser installation status and routing rules."""
 
-    parser: str = Field(..., description="Active parser name (e.g. 'hybrid', 'docling', 'paddle').")
+    parser: str = Field(..., description="Active parser mode: 'auto', 'simple', or 'advanced'.")
     paddle_installed: bool = Field(default=False, description="Whether PaddleOCR/PPStructure is installed.")
     docling_installed: bool = Field(default=False, description="Whether Docling is installed.")
+    simple_installed: bool = Field(default=False, description="Whether simple parser libs (pypdf, python-docx, etc.) are installed.")
     routing: dict[str, Any] = Field(default_factory=dict, description="File-type-to-parser routing rules.")
 
 

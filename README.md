@@ -7,7 +7,7 @@ Built on [FastAPI](https://fastapi.tiangolo.com/) + [LightRAG](https://github.co
 ## Features
 
 - **Multi-Knowledgebase** — Create isolated knowledge bases, each with its own documents, metadata, and RAG engine
-- **Multimodal Document Processing** — PDFs, images, Office docs, HTML via hybrid parser (PaddleOCR + Docling)
+- **Three-Tier Document Parsing** — Text-only (zero deps), simple (pypdf/docx ~2MB), advanced (PaddleOCR+Docling ~1GB+) — auto-selects the best available
 - **6 Query Modes** — local, global, hybrid, naive, mix, bypass
 - **Streaming Responses** — NDJSON streaming for real-time query output
 - **Knowledge Graph** — Entity/relationship extraction with graph query endpoints
@@ -28,12 +28,15 @@ Built on [FastAPI](https://fastapi.tiangolo.com/) + [LightRAG](https://github.co
 ### Installation
 
 ```bash
-# Clone and install
+# Clone and install (text files only — .txt, .md, .csv)
 git clone <repo-url> && cd inforag
 pip install -e ".[dev]"
 
-# Optional parsers
-pip install -e ".[paddle]"   # PaddleOCR for PDFs/images
+# Lightweight parser for PDF/DOCX/PPTX/XLSX text extraction (~2MB)
+pip install -e ".[simple]"
+
+# Advanced parsers (OCR, layout analysis, tables, formulas)
+pip install -e ".[paddle]"   # PaddleOCR for PDFs/images (~1GB+)
 pip install -e ".[docling]"  # Docling for Office/HTML documents
 ```
 
@@ -53,6 +56,7 @@ Key settings in `.env`:
 | `EMBEDDING_MODEL` | `text-embedding-3-small` | Embedding model |
 | `DATABASE_URL` | `sqlite+aiosqlite:///./inforag.db` | SQLite or PostgreSQL |
 | `VECTOR_STORAGE` | `NanoVectorDBStorage` | Vector DB backend (see below) |
+| `PARSER` | `auto` | Parser mode: `auto`, `simple`, or `advanced` (see below) |
 | `API_KEY` | _(empty = no auth)_ | Optional API key for authentication |
 | `PORT` | `8000` | Server port |
 
@@ -112,45 +116,54 @@ curl -X POST http://localhost:8000/api/v1/knowledgebases/{kb_id}/query \
   }'
 ```
 
-## Document Parsing — HybridParser
+## Document Parsing
 
-InfoRAG uses a **HybridParser** that routes documents to the best available parser based on file type.
+InfoRAG uses a **three-tier parser architecture** that auto-selects the best available parser for each document type. Control the behavior with the `PARSER` env var.
 
-### Routing
+### Parser Modes
 
-| File Types | Processing | Capabilities |
-|------------|-----------|-------------|
-| Text (TXT, MD, CSV) | Direct text insert | No parser needed — instant processing |
-| PDF | PaddleOCR PP-StructureV3 | Layout detection (20 categories), table recognition, formula detection, chart-to-table, reading order recovery |
-| Images (PNG, JPG, BMP, TIFF) | PaddleOCR PP-StructureV3 | Same as PDF |
-| Office (DOC, DOCX, PPT, PPTX, XLS, XLSX) | Docling | Native Office format parsing, table recognition, image extraction |
-| HTML (HTML, HTM, XHTML) | Docling | Native HTML parsing, layout analysis |
+| `PARSER=` | Behavior |
+|-----------|----------|
+| `auto` (default) | Try advanced parser first, fall back to simple if available |
+| `simple` | Always use lightweight SimpleParser (text extraction only) |
+| `advanced` | Always use PaddleOCR + Docling (fails if not installed) |
 
-Plain text files are read directly and inserted without any parser overhead. Complex documents (PDF, images, Office, HTML) go through the HybridParser for structured content extraction.
-
-### Installation
-
-Both parsers are optional and independently installable:
+### Three Install Tiers
 
 ```bash
-# PaddleOCR for PDFs and images
-pip install -e ".[paddle]"
-
-# Docling for Office documents and HTML
-pip install -e ".[docling]"
+pip install -e .                    # Text files only (.txt, .md, .csv)
+pip install -e ".[simple]"          # + PDF/DOCX/PPTX/XLSX text extraction (~2MB)
+pip install -e ".[paddle,docling]"  # + OCR, layout analysis, tables, formulas (~1GB+)
 ```
 
-Text files (`.txt`, `.md`, `.csv`) require no parser. At least one parser must be installed for PDF/image/Office/HTML processing. Check status: `GET /api/v1/config/parsers`
+### Routing by File Type
 
-> **Windows note:** PaddleOCR requires PaddlePaddle 3.1.0 for CPU mode (`pip install paddlepaddle==3.1.0`).
+| File Types | Simple Parser | Advanced Parser |
+|------------|--------------|-----------------|
+| Text (TXT, MD, CSV) | Direct insert (no parser) | Direct insert (no parser) |
+| PDF | pypdf (text extraction) | PaddleOCR PP-StructureV3 (OCR, layout, tables, formulas) |
+| DOCX | python-docx (paragraphs + tables) | Docling (full layout analysis) |
+| PPTX | python-pptx (slide text + tables) | Docling |
+| XLSX | openpyxl (sheets as tables) | Docling |
+| Images (PNG, JPG, BMP, TIFF) | Not supported (needs OCR) | PaddleOCR PP-StructureV3 |
+| Legacy Office (DOC, PPT, XLS) | Not supported | Docling |
+| HTML (HTML, HTM, XHTML) | Not supported | Docling |
+
+In `auto` mode, formats that the simple parser can't handle (images, legacy Office, HTML) will always use the advanced parser. If neither is available, a clear error message with install hints is returned.
 
 ### How It Works
 
 1. Upload a document to a knowledgebase
 2. Call the process endpoint
-3. **Text files** (`.txt`, `.md`, `.csv`) — read directly, inserted via LightRAG (fast)
-4. **Complex files** — HybridParser routes by extension, extracts structured content (text, tables, formulas, images)
-5. RAGAnything chunks the content and builds the knowledge graph + vector embeddings
+3. **Text files** (`.txt`, `.md`, `.csv`) — read directly, inserted via LightRAG (fast path)
+4. **PDF/Office files** — routed to simple or advanced parser based on `PARSER` mode
+5. **Images/HTML** — always require advanced parser (PaddleOCR or Docling)
+6. Parser returns structured content blocks (text, tables, formulas, images)
+7. RAGAnything chunks the content and builds the knowledge graph + vector embeddings
+
+Check parser status: `GET /api/v1/config/parsers`
+
+> **Windows note:** PaddleOCR requires PaddlePaddle 3.1.0 for CPU mode (`pip install paddlepaddle==3.1.0`).
 
 ## Vector DB Backends
 
@@ -316,7 +329,7 @@ Install driver: `pip install -e ".[pg]"`
 ```bash
 pip install -e ".[dev]"
 
-# All tests (332 total: 309 unit + 23 integration)
+# All tests (373 total: 350 unit + 23 integration)
 python -m pytest tests/ -v
 
 # Unit tests only (fast, no real RAG init)
@@ -329,7 +342,7 @@ python -m pytest tests/integration/ -v
 python scripts/e2e_test.py
 ```
 
-332 tests covering all endpoints, DB operations, metadata, vector backends, auth, parsers, RAG initialization, KB lifecycle, and document processing.
+373 tests covering all endpoints, DB operations, metadata, vector backends, auth, parsers (simple + advanced + auto modes), RAG initialization, KB lifecycle, and document processing.
 
 ### Lint
 
@@ -353,11 +366,11 @@ src/inforag/
   models/              # Pydantic request/response schemas
   routers/v1/          # API endpoint handlers
   services/            # Business logic (rag_service, kb_manager)
-  parser/              # Document parsers (hybrid, ppstructure)
+  parser/              # Document parsers (hybrid, simple, ppstructure)
   middleware/          # Request ID middleware
 tests/
   conftest.py          # Unit test fixtures (MockRAGService, MockKBManager)
-  test_*.py            # 15 unit test files (309 tests)
+  test_*.py            # 17 unit test files (350 tests)
   integration/         # 23 integration tests (real RAG + DB, mocked LLM)
 scripts/
   e2e_test.py          # 40-test E2E suite against live server

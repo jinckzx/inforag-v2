@@ -37,10 +37,13 @@ class DocumentAlreadyProcessingError(InfoRAGError):
 
 
 class ParserNotAvailableError(InfoRAGError):
-    def __init__(self, parser_name: str):
+    def __init__(self, parser_name: str, install_hint: str = ""):
+        msg = f"Parser '{parser_name}' is not installed or available"
+        if install_hint:
+            msg += f". {install_hint}"
         super().__init__(
             code="PARSER_NOT_AVAILABLE",
-            message=f"Parser '{parser_name}' is not installed or available",
+            message=msg,
             status_code=503,
         )
 

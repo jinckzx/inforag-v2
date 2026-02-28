@@ -43,8 +43,11 @@ class Settings(BaseSettings):
     parser_output_dir: str = "./parser_output"
     kb_storage_dir: str = "./knowledgebases"
 
-    # Parser
-    parser: str = "hybrid"
+    # Parser mode: "auto" (default), "simple", or "advanced"
+    # - auto: prefer advanced (PaddleOCR/Docling), fall back to simple
+    # - simple: lightweight text extraction (pypdf, python-docx, etc.)
+    # - advanced: PaddleOCR + Docling (layout, OCR, formulas)
+    parser: str = "auto"
 
     # Server
     host: str = "0.0.0.0"

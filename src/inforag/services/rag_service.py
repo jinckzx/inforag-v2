@@ -69,8 +69,11 @@ class RAGService:
             },
         )
 
-        # Override with HybridParser
-        self.rag.doc_parser = HybridParser()
+        # Override with HybridParser using configured mode
+        parser_mode = self.settings.parser
+        if parser_mode == "hybrid":
+            parser_mode = "advanced"
+        self.rag.doc_parser = HybridParser(mode=parser_mode)
 
         # Skip parser installation check — we handle parser availability
         # separately at document processing time.
@@ -413,7 +416,7 @@ class RAGService:
             parser = self.rag.doc_parser
             components["parser"] = {
                 "status": "ok" if parser.check_installation() else "unavailable",
-                "type": "hybrid",
+                "type": self.settings.parser,
             }
 
         return {

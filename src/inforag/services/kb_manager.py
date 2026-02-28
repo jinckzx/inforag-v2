@@ -95,11 +95,19 @@ class KnowledgebaseManager:
         self.settings = settings
         self._db = database
         self._kbs: dict[str, KBInstance] = {}
-        self._shared_parser: Optional[HybridParser] = None
+        self._shared_parser: Optional[Any] = None
         self._lock = asyncio.Lock()
         self._id_counter = 0
         # In-memory fallback for when no DB is available (tests, legacy mode)
         self._mem_batches: dict[str, dict[str, Any]] = {}
+
+    def _create_parser(self) -> HybridParser:
+        """Create a HybridParser with the configured mode."""
+        mode = self.settings.parser
+        # Backward compat: "hybrid" → "advanced"
+        if mode == "hybrid":
+            mode = "advanced"
+        return HybridParser(mode=mode)
 
     @property
     def kb_storage_dir(self) -> Path:
@@ -212,7 +220,7 @@ class KnowledgebaseManager:
             )
 
             if self._shared_parser is None:
-                self._shared_parser = HybridParser()
+                self._shared_parser = self._create_parser()
             kb.rag.doc_parser = self._shared_parser
 
             # Skip RAGAnything's parser installation check — we handle parser
@@ -420,7 +428,7 @@ class KnowledgebaseManager:
                 # Step 1: Parse with our HybridParser (runs in a thread
                 # because PaddleOCR / Docling parsing is CPU-heavy).
                 if self._shared_parser is None:
-                    self._shared_parser = HybridParser()
+                    self._shared_parser = self._create_parser()
                 content_list = await asyncio.to_thread(
                     self._shared_parser.parse_document,
                     file_path,
