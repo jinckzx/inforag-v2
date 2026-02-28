@@ -1,0 +1,66 @@
+"""InfoRAG configuration via Pydantic Settings with .env support."""
+
+from pathlib import Path
+from typing import Optional
+
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    # LLM
+    llm_model: str = "gpt-4o-mini"
+    llm_api_base: str = "https://api.openai.com/v1"
+    llm_api_key: str = ""
+    llm_max_tokens: int = 4096
+
+    # Vision
+    vision_model: str = "gpt-4o-mini"
+    vision_api_base: str = "https://api.openai.com/v1"
+    vision_api_key: str = ""
+
+    # Embedding
+    embedding_model: str = "text-embedding-3-small"
+    embedding_api_base: str = "https://api.openai.com/v1"
+    embedding_api_key: str = ""
+    embedding_dimensions: int = 1536
+    embedding_max_tokens: int = 8192
+
+    # Database
+    database_url: str = "sqlite+aiosqlite:///./inforag.db"
+
+    # Vector Storage Backend
+    vector_storage: str = "NanoVectorDBStorage"
+
+    # Storage
+    working_dir: str = "./rag_storage"
+    upload_dir: str = "./uploads"
+    parser_output_dir: str = "./parser_output"
+    kb_storage_dir: str = "./knowledgebases"
+
+    # Parser
+    parser: str = "hybrid"
+
+    # Server
+    host: str = "0.0.0.0"
+    port: int = 8000
+    workers: int = 1
+
+    # Auth
+    api_key: Optional[str] = None
+
+    # Logging
+    log_level: str = "INFO"
+
+    def ensure_directories(self) -> None:
+        """Create required directories if they don't exist."""
+        for d in [self.working_dir, self.upload_dir, self.parser_output_dir, self.kb_storage_dir]:
+            Path(d).mkdir(parents=True, exist_ok=True)
+
+
+settings = Settings()

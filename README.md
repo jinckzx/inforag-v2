@@ -1,0 +1,365 @@
+# InfoRAG
+
+Enterprise-grade multimodal RAG (Retrieval-Augmented Generation) solution with multi-knowledgebase management, knowledge graph queries, and metadata-filtered retrieval.
+
+Built on [FastAPI](https://fastapi.tiangolo.com/) + [LightRAG](https://github.com/HKUDS/LightRAG) + [RAGAnything](https://github.com/HKUDS/RAGAnything).
+
+## Features
+
+- **Multi-Knowledgebase** — Create isolated knowledge bases, each with its own documents, metadata, and RAG engine
+- **Multimodal Document Processing** — PDFs, images, Office docs, HTML via hybrid parser (PaddleOCR + Docling)
+- **6 Query Modes** — local, global, hybrid, naive, mix, bypass
+- **Streaming Responses** — NDJSON streaming for real-time query output
+- **Knowledge Graph** — Entity/relationship extraction with graph query endpoints
+- **Custom Metadata** — Define typed fields (string/number/date) per KB, assign to documents, filter queries by metadata
+- **Configurable Vector DB** — NanoVectorDB (default), Qdrant, Milvus, PostgreSQL/pgvector, MongoDB Atlas, FAISS
+- **Multi-KB Query** — Fan-out queries across multiple KBs with LLM-powered answer merging
+- **Batch Upload** — Upload and process multiple documents in a single operation
+- **VLM-Enhanced Queries** — Vision-language model support for image-aware retrieval
+- **API Key Auth** — Optional X-API-KEY header authentication
+
+## Quick Start
+
+### Prerequisites
+
+- Python 3.10+
+- An OpenAI-compatible API key (for LLM, embedding, and vision models)
+
+### Installation
+
+```bash
+# Clone and install
+git clone <repo-url> && cd inforag
+pip install -e ".[dev]"
+
+# Optional parsers
+pip install -e ".[paddle]"   # PaddleOCR for PDFs/images
+pip install -e ".[docling]"  # Docling for Office/HTML documents
+```
+
+### Configuration
+
+```bash
+cp .env.example .env
+# Edit .env — at minimum set LLM_API_KEY
+```
+
+Key settings in `.env`:
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `LLM_API_KEY` | _(required)_ | OpenAI-compatible API key |
+| `LLM_MODEL` | `gpt-4o-mini` | LLM model for generation |
+| `EMBEDDING_MODEL` | `text-embedding-3-small` | Embedding model |
+| `DATABASE_URL` | `sqlite+aiosqlite:///./inforag.db` | SQLite or PostgreSQL |
+| `VECTOR_STORAGE` | `NanoVectorDBStorage` | Vector DB backend (see below) |
+| `API_KEY` | _(empty = no auth)_ | Optional API key for authentication |
+| `PORT` | `8000` | Server port |
+
+### Run
+
+```bash
+# Start the server
+inforag
+
+# Or directly
+python -m uvicorn inforag.main:app --host 0.0.0.0 --port 8000
+```
+
+API docs available at: `http://localhost:8000/docs` (Swagger) or `http://localhost:8000/redoc`
+
+## Usage
+
+### Create a Knowledgebase
+
+```bash
+curl -X POST http://localhost:8000/api/v1/knowledgebases \
+  -H "Content-Type: application/json" \
+  -d '{"name": "My KB", "description": "Product documentation"}'
+```
+
+### Upload a Document
+
+```bash
+curl -X POST http://localhost:8000/api/v1/knowledgebases/{kb_id}/documents \
+  -F "file=@document.pdf"
+```
+
+### Process the Document
+
+```bash
+curl -X POST http://localhost:8000/api/v1/knowledgebases/{kb_id}/documents/{doc_id}/process
+```
+
+### Query
+
+```bash
+curl -X POST http://localhost:8000/api/v1/knowledgebases/{kb_id}/query \
+  -H "Content-Type: application/json" \
+  -d '{"query": "What are the key features?", "mode": "mix"}'
+```
+
+### Query with Metadata Filters
+
+```bash
+curl -X POST http://localhost:8000/api/v1/knowledgebases/{kb_id}/query \
+  -H "Content-Type: application/json" \
+  -d '{
+    "query": "Latest policies",
+    "metadata_filters": [
+      {"field_id": "mf-abc123", "operator": "eq", "value": "legal"}
+    ]
+  }'
+```
+
+## Document Parsing — HybridParser
+
+InfoRAG uses a **HybridParser** that routes documents to the best available parser based on file type.
+
+### Routing
+
+| File Types | Processing | Capabilities |
+|------------|-----------|-------------|
+| Text (TXT, MD, CSV) | Direct text insert | No parser needed — instant processing |
+| PDF | PaddleOCR PP-StructureV3 | Layout detection (20 categories), table recognition, formula detection, chart-to-table, reading order recovery |
+| Images (PNG, JPG, BMP, TIFF) | PaddleOCR PP-StructureV3 | Same as PDF |
+| Office (DOC, DOCX, PPT, PPTX, XLS, XLSX) | Docling | Native Office format parsing, table recognition, image extraction |
+| HTML (HTML, HTM, XHTML) | Docling | Native HTML parsing, layout analysis |
+
+Plain text files are read directly and inserted without any parser overhead. Complex documents (PDF, images, Office, HTML) go through the HybridParser for structured content extraction.
+
+### Installation
+
+Both parsers are optional and independently installable:
+
+```bash
+# PaddleOCR for PDFs and images
+pip install -e ".[paddle]"
+
+# Docling for Office documents and HTML
+pip install -e ".[docling]"
+```
+
+Text files (`.txt`, `.md`, `.csv`) require no parser. At least one parser must be installed for PDF/image/Office/HTML processing. Check status: `GET /api/v1/config/parsers`
+
+> **Windows note:** PaddleOCR requires PaddlePaddle 3.1.0 for CPU mode (`pip install paddlepaddle==3.1.0`).
+
+### How It Works
+
+1. Upload a document to a knowledgebase
+2. Call the process endpoint
+3. **Text files** (`.txt`, `.md`, `.csv`) — read directly, inserted via LightRAG (fast)
+4. **Complex files** — HybridParser routes by extension, extracts structured content (text, tables, formulas, images)
+5. RAGAnything chunks the content and builds the knowledge graph + vector embeddings
+
+## Vector DB Backends
+
+InfoRAG supports 6 vector database backends via LightRAG. Set `VECTOR_STORAGE` in `.env`:
+
+| Backend | `VECTOR_STORAGE` Value | Required Env Vars | Metadata Filter |
+|---------|----------------------|-------------------|-----------------|
+| NanoVectorDB | `NanoVectorDBStorage` | _(none)_ | Post-query |
+| FAISS | `FaissVectorDBStorage` | _(none)_ | Post-query |
+| PostgreSQL/pgvector | `PGVectorStorage` | `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DATABASE` | Native |
+| Milvus | `MilvusVectorDBStorage` | `MILVUS_URI` | Native |
+| Qdrant | `QdrantVectorDBStorage` | `QDRANT_URL` | Native |
+| MongoDB Atlas | `MongoVectorDBStorage` | `MONGO_URI`, `MONGO_DATABASE` | Native |
+
+Example — switch to Qdrant:
+```env
+VECTOR_STORAGE=QdrantVectorDBStorage
+QDRANT_URL=http://localhost:6333
+```
+
+Check active backend: `GET /api/v1/config/vector-backends`
+
+## API Reference
+
+54 endpoints organized into 8 groups. Full interactive docs at `/docs`.
+
+### Health & Configuration
+| Method | Endpoint | Description |
+|--------|----------|-------------|
+| GET | `/api/v1/health` | Liveness check |
+| GET | `/api/v1/health/ready` | Readiness probe |
+| GET | `/api/v1/config` | System configuration |
+| GET | `/api/v1/config/parsers` | Parser status |
+| GET | `/api/v1/config/vector-backends` | Vector DB backends |
+
+### Knowledgebases
+| Method | Endpoint | Description |
+|--------|----------|-------------|
+| POST | `/api/v1/knowledgebases` | Create KB |
+| GET | `/api/v1/knowledgebases` | List KBs |
+| GET | `/api/v1/knowledgebases/{id}` | Get KB |
+| PATCH | `/api/v1/knowledgebases/{id}` | Update KB |
+| DELETE | `/api/v1/knowledgebases/{id}` | Delete KB |
+| GET | `/api/v1/knowledgebases/{id}/stats` | KB statistics |
+
+### KB Metadata Fields
+| Method | Endpoint | Description |
+|--------|----------|-------------|
+| POST | `/api/v1/knowledgebases/{id}/metadata` | Create field |
+| GET | `/api/v1/knowledgebases/{id}/metadata` | List fields |
+| PATCH | `/api/v1/knowledgebases/{id}/metadata/{field_id}` | Rename field |
+| DELETE | `/api/v1/knowledgebases/{id}/metadata/{field_id}` | Delete field |
+
+### KB Documents
+| Method | Endpoint | Description |
+|--------|----------|-------------|
+| POST | `/api/v1/knowledgebases/{id}/documents` | Upload document |
+| GET | `/api/v1/knowledgebases/{id}/documents` | List documents (filter, sort, search) |
+| GET | `/api/v1/knowledgebases/{id}/documents/{doc_id}` | Get document |
+| PATCH | `/api/v1/knowledgebases/{id}/documents/{doc_id}` | Update document |
+| DELETE | `/api/v1/knowledgebases/{id}/documents/{doc_id}` | Delete document |
+| POST | `/api/v1/knowledgebases/{id}/documents/{doc_id}/process` | Process document |
+| GET | `/api/v1/knowledgebases/{id}/documents/{doc_id}/metadata` | Get doc metadata |
+| PUT | `/api/v1/knowledgebases/{id}/documents/{doc_id}/metadata` | Set doc metadata |
+| POST | `/api/v1/knowledgebases/{id}/documents/metadata` | Batch set metadata |
+| POST | `/api/v1/knowledgebases/{id}/documents/bulk` | Bulk enable/disable/delete |
+| POST | `/api/v1/knowledgebases/{id}/documents/text` | Insert raw text |
+
+### KB Queries
+| Method | Endpoint | Description |
+|--------|----------|-------------|
+| POST | `/api/v1/knowledgebases/{id}/query` | Query KB |
+| POST | `/api/v1/knowledgebases/{id}/query/stream` | Streaming query |
+| POST | `/api/v1/knowledgebases/{id}/query/context` | Context only (no LLM) |
+| POST | `/api/v1/knowledgebases/{id}/query/multimodal` | Multimodal query |
+
+### Batch Operations
+| Method | Endpoint | Description |
+|--------|----------|-------------|
+| POST | `/api/v1/knowledgebases/{id}/batches` | Batch upload |
+| GET | `/api/v1/knowledgebases/{id}/batches` | List batches |
+| GET | `/api/v1/knowledgebases/{id}/batches/{batch_id}` | Batch status |
+| POST | `/api/v1/knowledgebases/{id}/batches/{batch_id}/process` | Process batch |
+
+### Multi-KB Query
+| Method | Endpoint | Description |
+|--------|----------|-------------|
+| POST | `/api/v1/knowledgebases/query` | Query multiple KBs with merge |
+
+### Knowledge Graph
+| Method | Endpoint | Description |
+|--------|----------|-------------|
+| GET | `/api/v1/graph/stats` | Graph statistics |
+| GET | `/api/v1/graph` | Full graph data |
+| GET | `/api/v1/graph/labels` | Entity labels |
+| GET | `/api/v1/graph/labels/popular` | Top entity labels |
+| GET | `/api/v1/graph/subgraph` | Subgraph around entity |
+| GET | `/api/v1/graph/entities/{name}` | Entity details |
+| GET | `/api/v1/graph/entities/{name}/exists` | Check entity exists |
+
+### Global Endpoints (legacy)
+| Method | Endpoint | Description |
+|--------|----------|-------------|
+| POST | `/api/v1/query` | Query (global) |
+| POST | `/api/v1/query/stream` | Streaming (global) |
+| POST | `/api/v1/query/context` | Context only (global) |
+| POST | `/api/v1/query/multimodal` | Multimodal (global) |
+| POST | `/api/v1/query/vlm` | VLM-enhanced |
+| POST | `/api/v1/documents` | Upload (global) |
+| GET | `/api/v1/documents` | List (global) |
+| GET | `/api/v1/images/{doc_id}/{filename}` | Serve parsed images |
+
+## Custom Metadata System
+
+Define custom fields per knowledgebase, assign values to documents, and filter queries.
+
+### Supported Field Types
+- `string` — Text values, supports `contains` operator
+- `number` — Numeric values, supports range operators
+- `date` — ISO date values, supports range operators
+
+### Filter Operators
+`eq`, `ne`, `gt`, `lt`, `gte`, `lte`, `contains`
+
+### Example Workflow
+
+```bash
+# 1. Create a metadata field
+curl -X POST .../knowledgebases/{kb_id}/metadata \
+  -d '{"name": "department", "field_type": "string"}'
+# Returns: {"id": "mf-abc123", "name": "department", ...}
+
+# 2. Assign value to a document
+curl -X PUT .../knowledgebases/{kb_id}/documents/{doc_id}/metadata \
+  -d '{"metadata": [{"field_id": "mf-abc123", "value": "engineering"}]}'
+
+# 3. Query with filter
+curl -X POST .../knowledgebases/{kb_id}/query \
+  -d '{
+    "query": "deployment process",
+    "metadata_filters": [{"field_id": "mf-abc123", "operator": "eq", "value": "engineering"}]
+  }'
+```
+
+## Database
+
+### SQLite (default)
+Zero configuration. Database file created automatically at `./inforag.db`.
+
+### PostgreSQL (production)
+```env
+DATABASE_URL=postgresql+asyncpg://user:password@localhost:5432/inforag
+```
+
+Apply schema: `psql -f scripts/pg_schema.sql`
+
+Install driver: `pip install -e ".[pg]"`
+
+## Development
+
+### Run Tests
+
+```bash
+pip install -e ".[dev]"
+
+# All tests (332 total: 309 unit + 23 integration)
+python -m pytest tests/ -v
+
+# Unit tests only (fast, no real RAG init)
+python -m pytest tests/ -m "not integration" -v
+
+# Integration tests only (real RAG + DB, mocked LLM)
+python -m pytest tests/integration/ -v
+
+# E2E API test (requires running server on localhost:8000)
+python scripts/e2e_test.py
+```
+
+332 tests covering all endpoints, DB operations, metadata, vector backends, auth, parsers, RAG initialization, KB lifecycle, and document processing.
+
+### Lint
+
+```bash
+ruff check src/ tests/
+```
+
+### Project Structure
+
+```
+src/inforag/
+  main.py              # FastAPI app & lifespan
+  config.py            # Settings (Pydantic BaseSettings + .env)
+  dependencies.py      # Dependency injection
+  exceptions.py        # Custom exceptions
+  vector_backends.py   # Vector DB backend registry
+  db/                  # Database layer (SQLAlchemy 2.0 async)
+    engine.py          # Connection management
+    models.py          # ORM models
+    repositories/      # Data access (base, kb, document, batch, metadata)
+  models/              # Pydantic request/response schemas
+  routers/v1/          # API endpoint handlers
+  services/            # Business logic (rag_service, kb_manager)
+  parser/              # Document parsers (hybrid, ppstructure)
+  middleware/          # Request ID middleware
+tests/
+  conftest.py          # Unit test fixtures (MockRAGService, MockKBManager)
+  test_*.py            # 15 unit test files (309 tests)
+  integration/         # 23 integration tests (real RAG + DB, mocked LLM)
+scripts/
+  e2e_test.py          # 40-test E2E suite against live server
+  pg_schema.sql        # PostgreSQL DDL
+```
