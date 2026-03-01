@@ -10,7 +10,7 @@ Built on [FastAPI](https://fastapi.tiangolo.com/) + [LightRAG](https://github.co
 - **Three-Tier Document Parsing** — Text-only (zero deps), simple (pypdf/docx ~2MB), advanced (PaddleOCR+Docling ~1GB+) — auto-selects the best available
 - **6 Query Modes** — local, global, hybrid, naive, mix, bypass
 - **Streaming Responses** — NDJSON streaming for real-time query output
-- **Knowledge Graph** — Entity/relationship extraction with graph query endpoints
+- **Knowledge Graph** — Per-KB entity/relationship extraction with graph query endpoints
 - **Custom Metadata** — Define typed fields (string/number/date) per KB, assign to documents, filter queries by metadata
 - **Configurable Storage Backends** — All 4 LightRAG storage dimensions (vector, graph, KV, doc_status) are configurable for horizontal scaling
 - **Configurable Vector DB** — NanoVectorDB (default), Qdrant, Milvus, PostgreSQL/pgvector, MongoDB Atlas, FAISS
@@ -258,7 +258,7 @@ Returns `scaling_ready: true` when all 4 dimensions use remote backends. Also in
 
 ## API Reference
 
-55 endpoints organized into 8 groups. Full interactive docs at `/docs`.
+44 endpoints organized into 9 groups. KB is the foundational construct — all document, query, and graph operations are KB-scoped. Full interactive docs at `/docs`.
 
 ### Health & Configuration
 | Method | Endpoint | Description |
@@ -297,6 +297,7 @@ Returns `scaling_ready: true` when all 4 dimensions use remote backends. Also in
 | PATCH | `/api/v1/knowledgebases/{id}/documents/{doc_id}` | Update document |
 | DELETE | `/api/v1/knowledgebases/{id}/documents/{doc_id}` | Delete document |
 | POST | `/api/v1/knowledgebases/{id}/documents/{doc_id}/process` | Process document |
+| POST | `/api/v1/knowledgebases/{id}/documents/{doc_id}/retry` | Retry failed processing |
 | GET | `/api/v1/knowledgebases/{id}/documents/{doc_id}/metadata` | Get doc metadata |
 | PUT | `/api/v1/knowledgebases/{id}/documents/{doc_id}/metadata` | Set doc metadata |
 | POST | `/api/v1/knowledgebases/{id}/documents/metadata` | Batch set metadata |
@@ -310,6 +311,18 @@ Returns `scaling_ready: true` when all 4 dimensions use remote backends. Also in
 | POST | `/api/v1/knowledgebases/{id}/query/stream` | Streaming query |
 | POST | `/api/v1/knowledgebases/{id}/query/context` | Context only (no LLM) |
 | POST | `/api/v1/knowledgebases/{id}/query/multimodal` | Multimodal query |
+| POST | `/api/v1/knowledgebases/{id}/query/vlm` | VLM-enhanced query |
+
+### KB Knowledge Graph
+| Method | Endpoint | Description |
+|--------|----------|-------------|
+| GET | `/api/v1/knowledgebases/{id}/graph/stats` | Graph statistics |
+| GET | `/api/v1/knowledgebases/{id}/graph` | Full graph data |
+| GET | `/api/v1/knowledgebases/{id}/graph/labels` | Entity labels |
+| GET | `/api/v1/knowledgebases/{id}/graph/labels/popular` | Top entity labels |
+| GET | `/api/v1/knowledgebases/{id}/graph/subgraph` | Subgraph around entity |
+| GET | `/api/v1/knowledgebases/{id}/graph/entities/{name}` | Entity details |
+| GET | `/api/v1/knowledgebases/{id}/graph/entities/{name}/exists` | Check entity exists |
 
 ### Batch Operations
 | Method | Endpoint | Description |
@@ -324,27 +337,9 @@ Returns `scaling_ready: true` when all 4 dimensions use remote backends. Also in
 |--------|----------|-------------|
 | POST | `/api/v1/knowledgebases/query` | Query multiple KBs with merge |
 
-### Knowledge Graph
+### Images
 | Method | Endpoint | Description |
 |--------|----------|-------------|
-| GET | `/api/v1/graph/stats` | Graph statistics |
-| GET | `/api/v1/graph` | Full graph data |
-| GET | `/api/v1/graph/labels` | Entity labels |
-| GET | `/api/v1/graph/labels/popular` | Top entity labels |
-| GET | `/api/v1/graph/subgraph` | Subgraph around entity |
-| GET | `/api/v1/graph/entities/{name}` | Entity details |
-| GET | `/api/v1/graph/entities/{name}/exists` | Check entity exists |
-
-### Global Endpoints (legacy)
-| Method | Endpoint | Description |
-|--------|----------|-------------|
-| POST | `/api/v1/query` | Query (global) |
-| POST | `/api/v1/query/stream` | Streaming (global) |
-| POST | `/api/v1/query/context` | Context only (global) |
-| POST | `/api/v1/query/multimodal` | Multimodal (global) |
-| POST | `/api/v1/query/vlm` | VLM-enhanced |
-| POST | `/api/v1/documents` | Upload (global) |
-| GET | `/api/v1/documents` | List (global) |
 | GET | `/api/v1/images/{doc_id}/{filename}` | Serve parsed images |
 
 ## Custom Metadata System
@@ -400,7 +395,7 @@ Install driver: `pip install -e ".[pg]"`
 ```bash
 pip install -e ".[dev]"
 
-# All tests (427 total: 401 unit + 26 integration)
+# All tests (350+ unit + 26 integration)
 python -m pytest tests/ -v
 
 # Unit tests only (fast, no real RAG init)
@@ -409,11 +404,11 @@ python -m pytest tests/ -m "not integration" -v
 # Integration tests only (real RAG + DB, mocked LLM)
 python -m pytest tests/integration/ -v
 
-# E2E API test (requires running server on localhost:8000)
+# E2E API test (40 tests, requires running server on localhost:8000)
 python scripts/e2e_test.py
 ```
 
-427 tests covering all endpoints, DB operations, metadata, vector/storage backends, horizontal scaling, distributed locking, auth, parsers (pdfplumber tables, pypdf fallback, simple + advanced + auto modes), RAG initialization, KB lifecycle, and document processing.
+350+ tests covering all KB-scoped endpoints, DB operations, metadata, knowledge graph, vector/storage backends, horizontal scaling, distributed locking, auth, parsers (pdfplumber tables, pypdf fallback, simple + advanced + auto modes), RAG initialization, KB lifecycle, and document processing.
 
 ### Lint
 
@@ -436,13 +431,15 @@ src/inforag/
     models.py          # ORM models
     repositories/      # Data access (base, kb, document, batch, metadata)
   models/              # Pydantic request/response schemas
-  routers/v1/          # API endpoint handlers
-  services/            # Business logic (rag_service, kb_manager)
+  routers/v1/          # API endpoint handlers (health, knowledgebases, kb_graph, batch, multi_query, images)
+  services/            # Business logic
+    rag_service.py     # Init/config/health wrapper (thin)
+    kb_manager.py      # All business logic (documents, queries, graph, metadata)
   parser/              # Document parsers (hybrid, simple, ppstructure)
   middleware/          # Request ID middleware
 tests/
   conftest.py          # Unit test fixtures (MockRAGService, MockKBManager)
-  test_*.py            # 19 unit test files (401 tests)
+  test_*.py            # 16 unit test files (350+ tests)
   integration/         # 26 integration tests (real RAG + DB, mocked LLM)
 scripts/
   e2e_test.py          # 40-test E2E suite against live server

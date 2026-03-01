@@ -6,9 +6,9 @@ from pathlib import Path
 from fastapi import APIRouter, Depends
 from fastapi.responses import FileResponse, JSONResponse
 
-from inforag.dependencies import get_rag_service, verify_api_key
+import inforag.config as _cfg
+from inforag.dependencies import verify_api_key
 from inforag.models.responses import error_responses
-from inforag.services.rag_service import RAGService
 
 router = APIRouter()
 
@@ -38,7 +38,6 @@ _SAFE_FILENAME_RE = re.compile(r"^[a-zA-Z0-9_\-][a-zA-Z0-9_\-. ]*$")
 async def serve_image(
     document_id: str,
     filename: str,
-    rag: RAGService = Depends(get_rag_service),
     _auth: str = Depends(verify_api_key),
 ):
     """Serve an extracted image from document processing."""
@@ -65,9 +64,10 @@ async def serve_image(
 
     # Search common image locations
     search_dirs = [
-        Path(rag.settings.parser_output_dir),
-        Path(rag.settings.upload_dir) / document_id,
-        Path(rag.settings.working_dir),
+        Path(_cfg.settings.parser_output_dir),
+        Path(_cfg.settings.upload_dir) / document_id,
+        Path(_cfg.settings.working_dir),
+        Path(_cfg.settings.kb_storage_dir),
     ]
 
     for base_dir in search_dirs:

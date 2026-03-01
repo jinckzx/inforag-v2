@@ -7,7 +7,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from inforag.config import Settings
-from tests.test_knowledgebases import MockKBManager
+from tests.conftest import MockKBManager
 
 
 # ---------------------------------------------------------------------------

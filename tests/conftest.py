@@ -7,6 +7,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from inforag.config import Settings
+from inforag.services.kb_manager import KnowledgebaseManager
 from inforag.services.rag_service import RAGService
 
 
@@ -107,10 +108,15 @@ class MockGraphStorage:
         }
 
     async def get_all_nodes(self):
-        return list(self._nodes.keys())
+        # Real LightRAG returns list[dict] with 'id' key included
+        return [{"id": k, **v} for k, v in self._nodes.items()]
 
     async def get_all_edges(self):
-        return self._edges
+        # Real LightRAG returns list[dict] with 'source', 'target' keys
+        return [
+            {"source": src, "target": tgt, **self._edge_data.get((src, tgt), {})}
+            for src, tgt in self._edges
+        ]
 
     async def get_node(self, node_id: str):
         return self._nodes.get(node_id)
@@ -142,11 +148,12 @@ class MockDocStatusStorage:
 
 @pytest.fixture
 def tmp_dirs(tmp_path):
-    """Create temporary directories for uploads, storage, parser output."""
+    """Create temporary directories for uploads, storage, parser output, KB storage."""
     dirs = {
         "working_dir": str(tmp_path / "rag_storage"),
         "upload_dir": str(tmp_path / "uploads"),
         "parser_output_dir": str(tmp_path / "parser_output"),
+        "kb_storage_dir": str(tmp_path / "knowledgebases"),
     }
     for d in dirs.values():
         Path(d).mkdir(parents=True, exist_ok=True)
@@ -160,6 +167,7 @@ def test_settings(tmp_dirs):
         working_dir=tmp_dirs["working_dir"],
         upload_dir=tmp_dirs["upload_dir"],
         parser_output_dir=tmp_dirs["parser_output_dir"],
+        kb_storage_dir=tmp_dirs["kb_storage_dir"],
         parser="hybrid",
         api_key="",
         llm_api_key="test-key",
@@ -174,6 +182,7 @@ def test_settings_with_auth(tmp_dirs):
         working_dir=tmp_dirs["working_dir"],
         upload_dir=tmp_dirs["upload_dir"],
         parser_output_dir=tmp_dirs["parser_output_dir"],
+        kb_storage_dir=tmp_dirs["kb_storage_dir"],
         parser="hybrid",
         api_key="test-secret-key-123",
         llm_api_key="test-key",
@@ -234,12 +243,66 @@ def sample_docx_bytes():
     return b"PK\x03\x04 fake docx content for testing"
 
 
+# ---------------------------------------------------------------------------
+# Mock KnowledgebaseManager
+# ---------------------------------------------------------------------------
+
+
+class MockKBManager(KnowledgebaseManager):
+    """KnowledgebaseManager with no real RAG/disk dependencies."""
+
+    def __init__(self, settings: Settings, database=None):
+        super().__init__(settings, database=database)
+        self._next_doc_id = "doc-abc123000001"
+
+    async def initialize(self):
+        pass  # No disk scanning
+
+    def _generate_doc_id(self, filename: str) -> str:
+        """Deterministic doc IDs for testing."""
+        doc_id = self._next_doc_id
+        num = int(self._next_doc_id.split("-")[1], 16) + 1
+        self._next_doc_id = f"doc-{num:012x}"
+        return doc_id
+
+    def start_processing(self, kb, doc_id: str, file_path: str, parse_method: str = "auto") -> None:
+        """No-op: avoids asyncio.create_task() which hangs TestClient."""
+        pass
+
+
 @pytest.fixture
-def uploaded_doc(client, sample_pdf_bytes):
-    """Upload a document and return the response JSON."""
-    resp = client.post(
-        "/api/v1/documents",
-        files={"file": ("test_report.pdf", sample_pdf_bytes, "application/pdf")},
-    )
-    assert resp.status_code == 201
-    return resp.json()
+def mock_kb_manager(test_settings):
+    return MockKBManager(test_settings)
+
+
+def _make_kb_client(kb_manager, test_settings):
+    """Helper to create a TestClient with injected KB manager."""
+    import inforag.config as cfg
+    import inforag.dependencies as deps
+    from inforag.main import create_app
+
+    original_settings = cfg.settings
+    original_service = deps._rag_service
+    original_kb = deps._kb_manager
+
+    cfg.settings = test_settings
+    deps._rag_service = MagicMock()
+    deps._rag_service._initialized = True
+    deps._rag_service.rag = MagicMock()
+    deps._rag_service.is_ready = True
+    deps._kb_manager = kb_manager
+
+    with patch.object(deps, "settings", test_settings):
+        app = create_app()
+        client = TestClient(app, raise_server_exceptions=False)
+        yield client
+
+    cfg.settings = original_settings
+    deps._rag_service = original_service
+    deps._kb_manager = original_kb
+
+
+@pytest.fixture
+def kb_client(mock_kb_manager, test_settings):
+    """TestClient with mocked KB manager, no auth required."""
+    yield from _make_kb_client(mock_kb_manager, test_settings)

@@ -211,20 +211,20 @@ def main():
         FAIL += 1
         print("  FAIL: Document still processing (timeout)")
 
-    # ---- Knowledge Graph ----
-    print("\n--- Knowledge Graph ---")
+    # ---- KB Knowledge Graph ----
+    print("\n--- KB Knowledge Graph ---")
 
-    r = requests.get(f"{BASE}/graph/stats")
-    check("GET /graph/stats", 200, r)
+    r = requests.get(f"{BASE}/knowledgebases/{KB_ID}/graph/stats")
+    check("GET /knowledgebases/{{id}}/graph/stats", 200, r)
 
-    r = requests.get(f"{BASE}/graph")
-    check("GET /graph (full)", 200, r)
+    r = requests.get(f"{BASE}/knowledgebases/{KB_ID}/graph")
+    check("GET /knowledgebases/{{id}}/graph (full)", 200, r)
 
-    r = requests.get(f"{BASE}/graph/labels")
-    check("GET /graph/labels", 200, r)
+    r = requests.get(f"{BASE}/knowledgebases/{KB_ID}/graph/labels")
+    check("GET /knowledgebases/{{id}}/graph/labels", 200, r)
 
-    r = requests.get(f"{BASE}/graph/labels/popular")
-    check("GET /graph/labels/popular", 200, r)
+    r = requests.get(f"{BASE}/knowledgebases/{KB_ID}/graph/labels/popular")
+    check("GET /knowledgebases/{{id}}/graph/labels/popular", 200, r)
 
     # ---- Cleanup ----
     print("\n--- Cleanup ---")

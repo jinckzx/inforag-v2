@@ -90,6 +90,7 @@ class VLMQueryResponse(BaseModel):
     vlm_enhanced: bool = Field(default=False, description="Whether VLM image analysis was used.")
     images_analyzed: int = Field(default=0, description="Number of images analyzed by the VLM.")
     mode: str = Field(..., description="RAG retrieval mode that was used.")
+    knowledgebase_id: Optional[str] = Field(default=None, description="ID of the knowledgebase that was queried.")
     metadata: dict[str, Any] = Field(default_factory=dict, description="Additional response metadata.")
 
 

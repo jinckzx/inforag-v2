@@ -1,110 +1,21 @@
 """Tests for Knowledgebase CRUD and KB-scoped document/query endpoints."""
 
 import asyncio
-import json
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from fastapi.testclient import TestClient
 
-from inforag.config import Settings
 from inforag.db.engine import Database
-from inforag.services.kb_manager import KBInstance, KnowledgebaseManager
+
+# MockKBManager, kb_client, mock_kb_manager, test_settings, sample_pdf_bytes
+# are all provided by conftest.py
 
 
 # ---------------------------------------------------------------------------
-# Mock KnowledgebaseManager
+# Fixtures unique to this module
 # ---------------------------------------------------------------------------
-
-
-class MockKBManager(KnowledgebaseManager):
-    """KnowledgebaseManager with no real RAG/disk dependencies."""
-
-    def __init__(self, settings: Settings, database: Database | None = None):
-        super().__init__(settings, database=database)
-        # Pre-seed an in-memory KB
-        self._next_doc_id = "doc-abc123000001"
-
-    async def initialize(self):
-        pass  # No disk scanning
-
-    def _generate_doc_id(self, filename: str) -> str:
-        """Deterministic doc IDs for testing."""
-        doc_id = self._next_doc_id
-        # Increment for next call
-        num = int(self._next_doc_id.split("-")[1], 16) + 1
-        self._next_doc_id = f"doc-{num:012x}"
-        return doc_id
-
-    def start_processing(self, kb, doc_id: str, file_path: str, parse_method: str = "auto") -> None:
-        """No-op: avoids asyncio.create_task() which hangs TestClient."""
-        pass
-
-
-# ---------------------------------------------------------------------------
-# Fixtures
-# ---------------------------------------------------------------------------
-
-
-@pytest.fixture
-def tmp_dirs(tmp_path):
-    dirs = {
-        "working_dir": str(tmp_path / "rag_storage"),
-        "upload_dir": str(tmp_path / "uploads"),
-        "parser_output_dir": str(tmp_path / "parser_output"),
-        "kb_storage_dir": str(tmp_path / "knowledgebases"),
-    }
-    for d in dirs.values():
-        Path(d).mkdir(parents=True, exist_ok=True)
-    return dirs
-
-
-@pytest.fixture
-def test_settings(tmp_dirs):
-    return Settings(
-        working_dir=tmp_dirs["working_dir"],
-        upload_dir=tmp_dirs["upload_dir"],
-        parser_output_dir=tmp_dirs["parser_output_dir"],
-        kb_storage_dir=tmp_dirs["kb_storage_dir"],
-        parser="hybrid",
-        api_key="",
-        llm_api_key="test-key",
-        llm_model="test-model",
-    )
-
-
-@pytest.fixture
-def mock_kb_manager(test_settings):
-    return MockKBManager(test_settings)
-
-
-@pytest.fixture
-def kb_client(mock_kb_manager, test_settings):
-    """TestClient with mocked KB manager, no auth."""
-    import inforag.config as cfg
-    import inforag.dependencies as deps
-    from inforag.main import create_app
-
-    original_settings = cfg.settings
-    original_service = deps._rag_service
-    original_kb = deps._kb_manager
-
-    cfg.settings = test_settings
-    deps._rag_service = MagicMock()
-    deps._rag_service._initialized = True
-    deps._rag_service.rag = MagicMock()
-    deps._rag_service.is_ready = True
-    deps._kb_manager = mock_kb_manager
-
-    with patch.object(deps, "settings", test_settings):
-        app = create_app()
-        client = TestClient(app, raise_server_exceptions=False)
-        yield client
-
-    cfg.settings = original_settings
-    deps._rag_service = original_service
-    deps._kb_manager = original_kb
 
 
 @pytest.fixture
@@ -115,18 +26,13 @@ async def created_kb(mock_kb_manager):
 
 
 @pytest.fixture
-def sample_pdf_bytes():
-    return b"%PDF-1.4 fake pdf content for testing"
-
-
-@pytest.fixture
 def db_kb_client(test_settings):
     """TestClient with MockKBManager backed by an in-memory SQLite database."""
     import inforag.config as cfg
     import inforag.dependencies as deps
     from inforag.main import create_app
+    from tests.conftest import MockKBManager
 
-    # Set up in-memory DB
     db = Database()
     loop = asyncio.new_event_loop()
     loop.run_until_complete(db.connect("sqlite+aiosqlite:///:memory:"))
@@ -1272,3 +1178,66 @@ class TestUUIDBasedIdGeneration:
         )
         assert resp.status_code == 201
         assert resp.json()["id"].startswith("doc-")
+
+
+# ---------------------------------------------------------------------------
+# KB Document Retry Tests
+# ---------------------------------------------------------------------------
+
+
+class TestKBDocumentRetry:
+    def test_retry_returns_202(self, kb_client, mock_kb_manager, sample_pdf_bytes):
+        create_resp = kb_client.post("/api/v1/knowledgebases", json={"name": "Retry KB"})
+        kb_id = create_resp.json()["id"]
+
+        upload_resp = kb_client.post(
+            f"/api/v1/knowledgebases/{kb_id}/documents",
+            files={"file": ("retry.pdf", sample_pdf_bytes, "application/pdf")},
+        )
+        doc_id = upload_resp.json()["id"]
+
+        # Retry checks file existence and calls start_processing (no-op in mock)
+        resp = kb_client.post(f"/api/v1/knowledgebases/{kb_id}/documents/{doc_id}/retry")
+        assert resp.status_code == 202
+        data = resp.json()
+        assert data["status"] == "processing"
+
+    def test_retry_nonexistent_doc_returns_404(self, kb_client):
+        create_resp = kb_client.post("/api/v1/knowledgebases", json={"name": "Retry404 KB"})
+        kb_id = create_resp.json()["id"]
+
+        resp = kb_client.post(f"/api/v1/knowledgebases/{kb_id}/documents/doc-fake/retry")
+        assert resp.status_code == 404
+
+
+# ---------------------------------------------------------------------------
+# KB VLM Query Tests
+# ---------------------------------------------------------------------------
+
+
+class TestKBVLMQuery:
+    def test_vlm_query_returns_200(self, kb_client, mock_kb_manager):
+        create_resp = kb_client.post("/api/v1/knowledgebases", json={"name": "VLM KB"})
+        kb_id = create_resp.json()["id"]
+
+        kb = mock_kb_manager.get_kb(kb_id)
+        kb._initialized = True
+        kb.rag = MagicMock()
+        kb.rag.lightrag = MagicMock()
+        kb.rag.aquery_vlm_enhanced = AsyncMock(return_value="VLM KB answer.")
+
+        resp = kb_client.post(
+            f"/api/v1/knowledgebases/{kb_id}/query/vlm",
+            json={"query": "Describe the chart"},
+        )
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["response"] == "VLM KB answer."
+        assert data["knowledgebase_id"] == kb_id
+
+    def test_vlm_query_nonexistent_kb_returns_404(self, kb_client):
+        resp = kb_client.post(
+            "/api/v1/knowledgebases/kb-nonexistent/query/vlm",
+            json={"query": "Test"},
+        )
+        assert resp.status_code == 404

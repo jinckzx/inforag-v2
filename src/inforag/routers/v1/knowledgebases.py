@@ -39,7 +39,14 @@ from inforag.models.knowledgebases import (
     KnowledgebaseStatus,
     KnowledgebaseUpdateRequest,
 )
-from inforag.models.queries import MultimodalQueryRequest, QueryRequest, QueryResponse, StreamChunk
+from inforag.models.queries import (
+    MultimodalQueryRequest,
+    QueryRequest,
+    QueryResponse,
+    StreamChunk,
+    VLMQueryRequest,
+    VLMQueryResponse,
+)
 from inforag.models.responses import error_responses
 from inforag.services.kb_manager import KnowledgebaseManager
 
@@ -508,6 +515,38 @@ async def process_document_in_kb(
     )
 
 
+@router.post(
+    "/{kb_id}/documents/{doc_id}/retry",
+    summary="Retry failed KB document",
+    response_model=DocumentProcessResponse,
+    status_code=202,
+    responses=error_responses(401, 404, 500),
+)
+async def retry_document_in_kb(
+    kb_id: str,
+    doc_id: str,
+    mgr: KnowledgebaseManager = Depends(get_kb_manager),
+    _auth: str = Depends(verify_api_key),
+):
+    """Reset a failed document and re-trigger processing within a KB."""
+    kb = mgr.get_kb(kb_id)
+    doc_dir = kb.upload_dir / doc_id
+    if not doc_dir.exists():
+        raise DocumentNotFoundError(doc_id)
+
+    files = list(doc_dir.iterdir())
+    if not files:
+        raise DocumentNotFoundError(doc_id)
+
+    mgr.start_processing(kb, doc_id, str(files[0]))
+
+    return DocumentProcessResponse(
+        id=doc_id,
+        status=DocumentStatus.PROCESSING,
+        message="Document reprocessing started",
+    )
+
+
 @router.delete(
     "/{kb_id}/documents/{doc_id}",
     summary="Delete KB document",
@@ -669,6 +708,36 @@ async def query_kb_multimodal(
     return QueryResponse(
         response=result["response"],
         mode=mode,
+        knowledgebase_id=kb_id,
+        metadata=result.get("filter_metadata", {}),
+    )
+
+
+@router.post(
+    "/{kb_id}/query/vlm",
+    summary="VLM-enhanced KB query",
+    response_model=VLMQueryResponse,
+    responses=error_responses(401, 404, 422, 500, 503),
+)
+async def query_kb_vlm(
+    kb_id: str,
+    request: VLMQueryRequest,
+    mgr: KnowledgebaseManager = Depends(get_kb_manager),
+    _auth: str = Depends(verify_api_key),
+):
+    """VLM-enhanced query against a KB — auto-detects images in retrieval context."""
+    kb = mgr.get_kb(kb_id)
+
+    kwargs = {}
+    if request.system_prompt:
+        kwargs["system_prompt"] = request.system_prompt
+
+    result = await mgr.query_vlm(kb, request.query, mode=request.mode.value, **kwargs)
+
+    return VLMQueryResponse(
+        response=result["response"],
+        vlm_enhanced=True,
+        mode=request.mode.value,
         knowledgebase_id=kb_id,
         metadata=result.get("filter_metadata", {}),
     )

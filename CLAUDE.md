@@ -16,8 +16,8 @@ HTTP Request → FastAPI Router → Service Layer → LightRAG/Database
 
 - **Routers** (`src/inforag/routers/v1/`) — HTTP endpoints, request validation
 - **Services** (`src/inforag/services/`) — Business logic
-  - `rag_service.py` — Global RAG singleton (wraps RAGAnything/LightRAG)
-  - `kb_manager.py` — Per-KB RAG instances, document CRUD, metadata, queries
+  - `rag_service.py` — Init/config/health wrapper (no document/query/graph logic)
+  - `kb_manager.py` — Per-KB RAG instances, document CRUD, metadata, queries, graph
 - **Repositories** (`src/inforag/db/repositories/`) — Database access (SQLAlchemy 2.0 async)
 - **Models** (`src/inforag/models/`) — Pydantic request/response schemas
 - **DB ORM** (`src/inforag/db/models.py`) — SQLAlchemy declarative models
@@ -44,7 +44,7 @@ Init order in `main.py` lifespan: Database → RAGService → KBManager
 
 LightRAG has 4 storage dimensions, all configurable via env vars. Registry: `src/inforag/storage_backends.py` (vector-only compat: `src/inforag/vector_backends.py`).
 
-All 4 are passed to LightRAG via `lightrag_kwargs` in both `rag_service.py` and `kb_manager.py`. LightRAG reads backend-specific connection env vars (e.g., `NEO4J_URI`, `POSTGRES_USER`) directly from the environment.
+All 4 are passed to LightRAG via `lightrag_kwargs` in `kb_manager.py` (per-KB initialization). LightRAG reads backend-specific connection env vars (e.g., `NEO4J_URI`, `POSTGRES_USER`) directly from the environment.
 
 **Vector Storage** (`VECTOR_STORAGE`):
 
@@ -205,9 +205,9 @@ Uses `uuid.uuid4()` for globally unique IDs — no per-process counter, safe acr
 - Filtering: AND-based intersection, operators: eq, ne, gt, lt, gte, lte, contains
 - Repository: `src/inforag/db/repositories/metadata_repo.py`
 
-## API Endpoints (55 total)
+## API Endpoints (44 total)
 
-All under `/api/v1` prefix.
+All under `/api/v1` prefix. KB is the foundational construct — all document, query, and graph operations are KB-scoped. No global document/query/graph endpoints exist.
 
 ### Health & Config (6)
 - `GET /health` — Liveness check
@@ -216,23 +216,6 @@ All under `/api/v1` prefix.
 - `GET /config/parsers` — Parser installation & routing
 - `GET /config/vector-backends` — Vector DB backend list
 - `GET /config/storage-backends` — All 4 storage dimensions + scaling readiness
-
-### Global Documents (8)
-- `POST /documents` — Upload file
-- `GET /documents` — List (paginated, filtered)
-- `GET /documents/{id}` — Detail
-- `POST /documents/{id}/process` — Start processing (202)
-- `GET /documents/{id}/status` — Processing status
-- `POST /documents/{id}/retry` — Retry failed
-- `DELETE /documents/{id}` — Delete
-- `POST /documents/text` — Insert raw text
-
-### Global Queries (5)
-- `POST /query` — Standard RAG query
-- `POST /query/stream` — NDJSON streaming
-- `POST /query/context` — Context only (no LLM)
-- `POST /query/multimodal` — With images/tables/equations
-- `POST /query/vlm` — VLM-enhanced
 
 ### Knowledgebase CRUD (6)
 - `POST /knowledgebases` — Create (201)
@@ -248,7 +231,7 @@ All under `/api/v1` prefix.
 - `PATCH /knowledgebases/{id}/metadata/{field_id}` — Rename
 - `DELETE /knowledgebases/{id}/metadata/{field_id}` — Delete (cascades values)
 
-### KB Documents (11)
+### KB Documents (12)
 - `POST /knowledgebases/{id}/documents` — Upload
 - `GET /knowledgebases/{id}/documents` — List (filter, sort, search, paginate)
 - `POST /knowledgebases/{id}/documents/metadata` — Batch set metadata
@@ -257,15 +240,26 @@ All under `/api/v1` prefix.
 - `PATCH /knowledgebases/{id}/documents/{doc_id}` — Update
 - `GET /knowledgebases/{id}/documents/{doc_id}/metadata` — Get metadata
 - `PUT /knowledgebases/{id}/documents/{doc_id}/metadata` — Set metadata
-- `POST /knowledgebases/{id}/documents/{doc_id}/process` — Process
+- `POST /knowledgebases/{id}/documents/{doc_id}/process` — Process (202)
+- `POST /knowledgebases/{id}/documents/{doc_id}/retry` — Retry failed (202)
 - `DELETE /knowledgebases/{id}/documents/{doc_id}` — Delete
 - `POST /knowledgebases/{id}/documents/text` — Insert text
 
-### KB Queries (4)
+### KB Queries (5)
 - `POST /knowledgebases/{id}/query` — Query (supports metadata_filters)
 - `POST /knowledgebases/{id}/query/stream` — Streaming
 - `POST /knowledgebases/{id}/query/context` — Context only
 - `POST /knowledgebases/{id}/query/multimodal` — Multimodal
+- `POST /knowledgebases/{id}/query/vlm` — VLM-enhanced
+
+### KB Knowledge Graph (7)
+- `GET /knowledgebases/{id}/graph/stats` — Node/edge counts, entity types
+- `GET /knowledgebases/{id}/graph` — Full graph (max_nodes limit)
+- `GET /knowledgebases/{id}/graph/labels` — Entity type labels
+- `GET /knowledgebases/{id}/graph/labels/popular` — Top N labels
+- `GET /knowledgebases/{id}/graph/subgraph` — Neighborhood subgraph
+- `GET /knowledgebases/{id}/graph/entities/{name}` — Entity detail
+- `GET /knowledgebases/{id}/graph/entities/{name}/exists` — Existence check
 
 ### Batch Operations (4)
 - `POST /knowledgebases/{id}/batches` — Batch upload (201)
@@ -276,33 +270,25 @@ All under `/api/v1` prefix.
 ### Multi-KB Query (1)
 - `POST /knowledgebases/query` — Fan-out + LLM merge
 
-### Knowledge Graph (7)
-- `GET /graph/stats` — Node/edge counts
-- `GET /graph` — Full graph (max_nodes limit)
-- `GET /graph/labels` — Entity type labels
-- `GET /graph/labels/popular` — Top N labels
-- `GET /graph/subgraph` — Neighborhood subgraph
-- `GET /graph/entities/{name}` — Entity detail
-- `GET /graph/entities/{name}/exists` — Existence check
-
 ### Images (1)
 - `GET /images/{document_id}/{filename}` — Serve parsed images
 
 ## Testing
 
-427 tests total. Run: `python -m pytest tests/ -v`
+350+ tests total. Run: `python -m pytest tests/ -v`
 
-### Unit Tests (401 tests, 19 files)
+### Unit Tests (~324 tests, 16 files)
 
 Key fixtures in `tests/conftest.py`:
-- `MockRAGService` — Mocks LightRAG, graph, doc_status
+- `MockRAGService` — Mocks LightRAG, graph, doc_status (used by health, images, auth)
+- `MockKBManager` — Real KB logic, mocked RAG backend (used by most endpoint tests)
 - `client` / `auth_client` — TestClient with mocked RAG, no/with auth
+- `kb_client` — TestClient with MockKBManager (in-memory, no DB)
 - `test_settings` — Settings pointing to tmp dirs
 
 KB tests in `tests/test_knowledgebases.py`:
-- `MockKBManager` — Real KB logic, mocked RAG backend
-- `kb_client` — TestClient with MockKBManager (in-memory, no DB)
 - `db_kb_client` — TestClient with real SQLite DB (for metadata tests)
+- `created_kb` — Pre-created KB for tests that need one
 
 ### Integration Tests (26 tests, `tests/integration/`)
 
@@ -321,7 +307,8 @@ Skip integration: `python -m pytest tests/ -m "not integration" -v`
 
 40-test suite that hits the live server. Covers all API groups: health, KB CRUD,
 metadata fields, document upload/management, batch upload, bulk actions,
-document processing (HybridParser + RAG insertion), knowledge graph, and cleanup.
+document processing (HybridParser + RAG insertion), KB knowledge graph, and cleanup.
+All document/query/graph tests are KB-scoped (no global endpoints).
 
 Run: `python scripts/e2e_test.py` (requires server on localhost:8000)
 
@@ -350,11 +337,11 @@ src/inforag/
     multi_query.py, batch.py, graph.py, metadata.py, health.py, responses.py
   routers/v1/
     __init__.py            # Assembles all sub-routers
-    health.py, documents.py, queries.py, knowledgebases.py,
-    batch.py, multi_query.py, graph.py, images.py
+    health.py, knowledgebases.py, kb_graph.py,
+    batch.py, multi_query.py, images.py
   services/
-    rag_service.py         # Global RAGService singleton
-    kb_manager.py          # KBInstance + KnowledgebaseManager
+    rag_service.py         # Init/config/health wrapper (thin)
+    kb_manager.py          # KBInstance + KnowledgebaseManager (all business logic)
   parser/
     __init__.py            # Exports HybridParser, SimpleParser
     hybrid_parser.py       # Routes by file type + mode (auto/simple/advanced)
@@ -365,7 +352,7 @@ src/inforag/
 
 tests/
   conftest.py              # MockRAGService, MockKBManager fixtures
-  test_*.py                # 19 unit test files (401 tests)
+  test_*.py                # 16 unit test files (~324 tests)
   integration/
     conftest.py            # Session-scoped event loop, mock LLM/embed
     test_rag_initialization.py

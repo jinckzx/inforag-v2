@@ -1271,6 +1271,128 @@ class KnowledgebaseManager:
         )
         return {"response": result, "filter_metadata": filter_meta}
 
+    async def query_vlm(
+        self, kb: KBInstance, query_text: str, mode: str = "mix",
+        metadata_filters: list[dict] | None = None, **kwargs,
+    ) -> dict:
+        """Execute a VLM-enhanced query against a KB."""
+        await self._ensure_rag_initialized(kb)
+        allowed_ids, filter_meta = await self._apply_metadata_filters(kb, metadata_filters)
+
+        if allowed_ids is not None and len(allowed_ids) == 0:
+            return {"response": "No documents match the specified metadata filters.", "filter_metadata": filter_meta}
+
+        kwargs = self._inject_doc_id_constraint(kwargs, allowed_ids)
+        result = await kb.rag.aquery_vlm_enhanced(query_text, mode=mode, **kwargs)
+        return {"response": result, "filter_metadata": filter_meta}
+
+    # --- KB-scoped Graph Operations ---
+
+    async def get_graph_stats(self, kb: KBInstance) -> dict[str, Any]:
+        """Get knowledge graph statistics for a KB."""
+        await self._ensure_rag_initialized(kb)
+        kg = kb.rag.lightrag.chunk_entity_relation_graph
+
+        # get_all_nodes() returns list[dict] with 'id', 'entity_type', etc.
+        nodes = await kg.get_all_nodes()
+        edges = await kg.get_all_edges()
+
+        entity_types: dict[str, int] = {}
+        for node in nodes:
+            et = node.get("entity_type", "unknown")
+            entity_types[et] = entity_types.get(et, 0) + 1
+
+        return {
+            "node_count": len(nodes),
+            "edge_count": len(edges),
+            "entity_types": entity_types,
+        }
+
+    async def get_graph_data(self, kb: KBInstance, max_nodes: int = 1000) -> dict[str, Any]:
+        """Get graph nodes and edges for a KB."""
+        await self._ensure_rag_initialized(kb)
+        kg = kb.rag.lightrag.chunk_entity_relation_graph
+
+        # get_all_nodes() returns list[dict] with 'id', 'entity_type', etc.
+        all_nodes = await kg.get_all_nodes()
+        node_list = [
+            {
+                "id": n.get("id"),
+                "entity_type": n.get("entity_type"),
+                "description": n.get("description"),
+                "source_id": n.get("source_id"),
+            }
+            for n in all_nodes[:max_nodes]
+        ]
+
+        # get_all_edges() returns list[dict] with 'source', 'target', etc.
+        all_edges = await kg.get_all_edges()
+        edge_list = []
+        node_ids = {n["id"] for n in node_list}
+        for edge in all_edges:
+            src, tgt = edge.get("source"), edge.get("target")
+            if src in node_ids and tgt in node_ids:
+                edge_list.append({
+                    "source": src,
+                    "target": tgt,
+                    "keywords": edge.get("keywords"),
+                    "weight": edge.get("weight", 1.0),
+                    "description": edge.get("description"),
+                })
+
+        return {
+            "nodes": node_list,
+            "edges": edge_list,
+            "stats": {"node_count": len(all_nodes), "edge_count": len(all_edges)},
+        }
+
+    async def get_entity(self, kb: KBInstance, entity_name: str) -> Optional[dict[str, Any]]:
+        """Get a single entity and its connections from a KB's graph."""
+        await self._ensure_rag_initialized(kb)
+        kg = kb.rag.lightrag.chunk_entity_relation_graph
+        node_data = await kg.get_node(entity_name)
+        if not node_data:
+            return None
+
+        # get_all_edges() returns list[dict] with 'source', 'target', etc.
+        all_edges = await kg.get_all_edges()
+        neighbors = []
+        edges = []
+        for edge in all_edges:
+            src, tgt = edge.get("source"), edge.get("target")
+            if src == entity_name or tgt == entity_name:
+                edges.append({
+                    "source": src,
+                    "target": tgt,
+                    "keywords": edge.get("keywords"),
+                    "weight": edge.get("weight", 1.0),
+                })
+                neighbor_id = tgt if src == entity_name else src
+                neighbor_data = await kg.get_node(neighbor_id)
+                if neighbor_data:
+                    neighbors.append({
+                        "id": neighbor_id,
+                        "entity_type": neighbor_data.get("entity_type"),
+                        "description": neighbor_data.get("description"),
+                    })
+
+        return {
+            "entity": {
+                "id": entity_name,
+                "entity_type": node_data.get("entity_type"),
+                "description": node_data.get("description"),
+                "source_id": node_data.get("source_id"),
+            },
+            "neighbors": neighbors,
+            "edges": edges,
+        }
+
+    async def entity_exists(self, kb: KBInstance, entity_name: str) -> bool:
+        """Check if an entity exists in a KB's graph."""
+        await self._ensure_rag_initialized(kb)
+        kg = kb.rag.lightrag.chunk_entity_relation_graph
+        return await kg.has_node(entity_name)
+
     # --- Multi-KB Query ---
 
     DEFAULT_MERGE_PROMPT = (
