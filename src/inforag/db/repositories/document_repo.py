@@ -119,6 +119,17 @@ class DocumentRepository(BaseRepository):
         stmt = select(func.count(DocumentRow.id)).where(DocumentRow.kb_id == kb_id)
         return (await self.session.execute(stmt)).scalar_one()
 
+    async def get_existing_ids_in_kb(self, kb_id: str, doc_ids: list[str]) -> set[str]:
+        """Return the subset of doc_ids that actually exist in the given KB."""
+        if not doc_ids:
+            return set()
+        stmt = select(DocumentRow.id).where(
+            DocumentRow.kb_id == kb_id,
+            DocumentRow.id.in_(doc_ids),
+        )
+        result = await self.session.execute(stmt)
+        return {r[0] for r in result.all()}
+
     async def list_by_batch(self, batch_id: str) -> list[DocumentRow]:
         stmt = select(DocumentRow).where(DocumentRow.batch_id == batch_id).order_by(
             DocumentRow.created_at

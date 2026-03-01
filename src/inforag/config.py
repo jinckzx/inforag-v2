@@ -52,6 +52,9 @@ class Settings(BaseSettings):
     # - advanced: PaddleOCR + Docling (layout, OCR, formulas)
     parser: str = "auto"
 
+    # Upload limits
+    max_upload_size_mb: int = 10  # Max single file upload size in MB
+
     # Server
     host: str = "0.0.0.0"
     port: int = 8000

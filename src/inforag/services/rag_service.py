@@ -94,8 +94,9 @@ class RAGService:
 
     async def shutdown(self) -> None:
         """Cleanup resources."""
-        # Cancel any running processing tasks
-        for task_id, task in self._processing_tasks.items():
+        # Snapshot task list to avoid dict-mutation during iteration
+        tasks = list(self._processing_tasks.items())
+        for task_id, task in tasks:
             if not task.done():
                 task.cancel()
                 logger.info("Cancelled processing task: %s", task_id)

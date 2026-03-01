@@ -8,6 +8,7 @@ from fastapi.responses import JSONResponse
 
 from inforag.dependencies import get_rag_service, verify_api_key
 from inforag.exceptions import DocumentNotFoundError
+from inforag.upload_security import sanitize_filename, validate_upload_size
 from inforag.models.common import DeleteResponse
 from inforag.models.documents import (
     DocumentProcessRequest,
@@ -40,7 +41,9 @@ async def upload_document(
 ):
     """Upload a document file. Returns doc ID. Does NOT start processing."""
     content = await file.read()
-    doc_info = await rag.save_upload(file.filename, content)
+    validate_upload_size(content)
+    safe_name = sanitize_filename(file.filename)
+    doc_info = await rag.save_upload(safe_name, content)
 
     return DocumentUploadResponse(
         id=doc_info["id"],

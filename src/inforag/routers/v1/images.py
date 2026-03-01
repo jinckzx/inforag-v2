@@ -1,5 +1,6 @@
 """Image serving endpoint for extracted document images."""
 
+import re
 from pathlib import Path
 
 from fastapi import APIRouter, Depends
@@ -12,6 +13,9 @@ from inforag.services.rag_service import RAGService
 router = APIRouter()
 
 ALLOWED_IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".gif", ".bmp", ".tiff", ".webp", ".svg"}
+
+# Only allow safe filename characters: alphanumeric, hyphens, underscores, dots
+_SAFE_FILENAME_RE = re.compile(r"^[a-zA-Z0-9_\-][a-zA-Z0-9_\-. ]*$")
 
 
 @router.get(
@@ -38,12 +42,25 @@ async def serve_image(
     _auth: str = Depends(verify_api_key),
 ):
     """Serve an extracted image from document processing."""
+    # --- Path traversal protection ---
+    # Reject any path separators or traversal sequences
+    if ".." in filename or "/" in filename or "\\" in filename:
+        return JSONResponse(
+            status_code=400,
+            content={"error": {"code": "INVALID_FILENAME", "message": "Invalid filename"}},
+        )
+    if not _SAFE_FILENAME_RE.match(filename):
+        return JSONResponse(
+            status_code=400,
+            content={"error": {"code": "INVALID_FILENAME", "message": "Invalid filename"}},
+        )
+
     # Validate filename extension
     ext = Path(filename).suffix.lower()
     if ext not in ALLOWED_IMAGE_EXTENSIONS:
         return JSONResponse(
             status_code=400,
-            content={"error": {"code": "INVALID_IMAGE_TYPE", "message": f"Not an image: {ext}"}},
+            content={"error": {"code": "INVALID_IMAGE_TYPE", "message": "Invalid file type"}},
         )
 
     # Search common image locations
@@ -54,17 +71,29 @@ async def serve_image(
     ]
 
     for base_dir in search_dirs:
+        if not base_dir.is_dir():
+            continue
+
         # Direct path
         candidate = base_dir / filename
+        # Verify resolved path stays within base_dir (defense in depth)
+        try:
+            candidate.resolve().relative_to(base_dir.resolve())
+        except ValueError:
+            continue
         if candidate.is_file():
             return FileResponse(str(candidate))
 
         # Search recursively (limited depth)
         for match in base_dir.rglob(filename):
+            try:
+                match.resolve().relative_to(base_dir.resolve())
+            except ValueError:
+                continue
             if match.is_file():
                 return FileResponse(str(match))
 
     return JSONResponse(
         status_code=404,
-        content={"error": {"code": "IMAGE_NOT_FOUND", "message": f"Image '{filename}' not found"}},
+        content={"error": {"code": "IMAGE_NOT_FOUND", "message": "Image not found"}},
     )

@@ -1,5 +1,6 @@
 """FastAPI dependency injection — RAG service singleton, KB manager, DB, and auth."""
 
+import hmac
 from typing import Optional
 
 from fastapi import Depends, Header
@@ -103,6 +104,6 @@ def verify_api_key(x_api_key: Optional[str] = Header(None)) -> Optional[str]:
     """Dependency: verify API key if configured."""
     if not settings.api_key:
         return None  # No auth configured
-    if x_api_key != settings.api_key:
+    if not x_api_key or not hmac.compare_digest(x_api_key, settings.api_key):
         raise AuthenticationError()
     return x_api_key

@@ -37,6 +37,16 @@ class MetadataRepository(BaseRepository):
     async def get_field(self, field_id: str) -> MetadataFieldRow | None:
         return await self.session.get(MetadataFieldRow, field_id)
 
+    async def get_fields_by_ids(
+        self, field_ids: list[str]
+    ) -> dict[str, MetadataFieldRow]:
+        """Fetch multiple fields in a single query. Returns {field_id: row}."""
+        if not field_ids:
+            return {}
+        stmt = select(MetadataFieldRow).where(MetadataFieldRow.id.in_(field_ids))
+        result = await self.session.execute(stmt)
+        return {row.id: row for row in result.scalars().all()}
+
     async def get_field_by_kb_and_name(
         self, kb_id: str, name: str
     ) -> MetadataFieldRow | None:
@@ -120,6 +130,19 @@ class MetadataRepository(BaseRepository):
         )
         result = await self.session.execute(stmt)
         return list(result.scalars().all())
+
+    async def get_document_metadata_with_fields(
+        self, doc_id: str
+    ) -> list[tuple[DocumentMetadataRow, MetadataFieldRow]]:
+        """Get metadata values joined with field definitions in a single query."""
+        stmt = (
+            select(DocumentMetadataRow, MetadataFieldRow)
+            .join(MetadataFieldRow, DocumentMetadataRow.field_id == MetadataFieldRow.id)
+            .where(DocumentMetadataRow.doc_id == doc_id)
+            .order_by(MetadataFieldRow.name)
+        )
+        result = await self.session.execute(stmt)
+        return list(result.tuples().all())
 
     async def batch_set_metadata(
         self,

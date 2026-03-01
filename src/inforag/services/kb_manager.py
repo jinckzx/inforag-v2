@@ -5,6 +5,7 @@ KBInstance objects are cached in memory for RAGAnything runtime access.
 """
 
 import asyncio
+import collections
 import logging
 import shutil
 import uuid
@@ -96,8 +97,10 @@ class KnowledgebaseManager:
         self._kbs: dict[str, KBInstance] = {}
         self._shared_parser: Optional[Any] = None
         self._lock = asyncio.Lock()
-        # In-memory fallback for when no DB is available (tests, legacy mode)
-        self._mem_batches: dict[str, dict[str, Any]] = {}
+        # In-memory fallback for when no DB is available (tests, legacy mode).
+        # Bounded to prevent unbounded growth in long-running processes.
+        self._mem_batches: collections.OrderedDict[str, dict[str, Any]] = collections.OrderedDict()
+        self._max_mem_batches: int = 1000
 
     def _create_parser(self) -> HybridParser:
         """Create a HybridParser with the configured mode."""
@@ -144,9 +147,12 @@ class KnowledgebaseManager:
     async def shutdown(self) -> None:
         """Shutdown all KB instances."""
         for kb_id, kb in self._kbs.items():
-            for task in kb._processing_tasks.values():
+            # Snapshot task list to avoid dict-mutation during iteration
+            tasks = list(kb._processing_tasks.items())
+            for task_id, task in tasks:
                 if not task.done():
                     task.cancel()
+                    logger.info("Cancelled processing task %s in KB %s", task_id, kb_id)
             kb._processing_tasks.clear()
             if kb.rag:
                 try:
@@ -311,7 +317,9 @@ class KnowledgebaseManager:
         """Delete a KB and all its data."""
         kb = self.get_kb(kb_id)
 
-        for task in kb._processing_tasks.values():
+        # Snapshot task list to avoid dict-mutation during iteration
+        tasks = list(kb._processing_tasks.items())
+        for task_id, task in tasks:
             if not task.done():
                 task.cancel()
         kb._processing_tasks.clear()
@@ -799,15 +807,11 @@ class KnowledgebaseManager:
                 raise DocumentNotFoundError(doc_id)
 
             meta_repo = MetadataRepository(session)
-            rows = await meta_repo.get_document_metadata(doc_id)
+            # Single joined query instead of N+1
+            rows_with_fields = await meta_repo.get_document_metadata_with_fields(doc_id)
 
-            # Eagerly load field info
             metadata = []
-            for row in rows:
-                field = await meta_repo.get_field(row.field_id)
-                if field is None:
-                    continue
-                # Return the appropriate typed value
+            for row, field in rows_with_fields:
                 if field.field_type == "number":
                     value = row.value_number
                 elif field.field_type == "date":
@@ -833,16 +837,23 @@ class KnowledgebaseManager:
         async with self._get_session() as session:
             meta_repo = MetadataRepository(session)
             doc_repo = DocumentRepository(session)
+
+            # Prefetch all referenced fields in one query
+            field_ids = [item["field_id"] for item in metadata_list]
+            fields_map = await meta_repo.get_fields_by_ids(field_ids)
+
+            # Validate all doc_ids exist in this KB in one query
+            valid_doc_ids = await doc_repo.get_existing_ids_in_kb(kb.kb_id, doc_ids)
+
             affected_docs = set()
             fields_set = 0
 
             for item in metadata_list:
-                field = await meta_repo.get_field(item["field_id"])
+                field = fields_map.get(item["field_id"])
                 if field is None or field.kb_id != kb.kb_id:
                     continue
                 for doc_id in doc_ids:
-                    doc = await doc_repo.get_by_kb_and_id(kb.kb_id, doc_id)
-                    if doc is None:
+                    if doc_id not in valid_doc_ids:
                         continue
                     await meta_repo.set_document_metadata(
                         doc_id=doc_id,
@@ -865,10 +876,13 @@ class KnowledgebaseManager:
 
         async with self._get_session() as session:
             meta_repo = MetadataRepository(session)
-            # Resolve field_type for each filter
+            # Prefetch all referenced fields in one query
+            field_ids = [f["field_id"] for f in filters]
+            fields_map = await meta_repo.get_fields_by_ids(field_ids)
+
             resolved = []
             for f in filters:
-                field = await meta_repo.get_field(f["field_id"])
+                field = fields_map.get(f["field_id"])
                 if field is None:
                     continue
                 resolved.append({
@@ -971,9 +985,11 @@ class KnowledgebaseManager:
             "updated_at": now.isoformat(),
         }
 
-        # In-memory fallback
+        # In-memory fallback (bounded — evict oldest when full)
         if self._db is None:
             self._mem_batches[batch_id] = batch
+            while len(self._mem_batches) > self._max_mem_batches:
+                self._mem_batches.popitem(last=False)
 
         logger.info(
             "KB %s: batch %s created with %d docs (%d failed)",

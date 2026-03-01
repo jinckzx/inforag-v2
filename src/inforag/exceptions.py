@@ -57,6 +57,15 @@ class RAGNotInitializedError(InfoRAGError):
         )
 
 
+class FileTooLargeError(InfoRAGError):
+    def __init__(self, size_bytes: int, max_bytes: int):
+        super().__init__(
+            code="FILE_TOO_LARGE",
+            message=f"File size {size_bytes // (1024*1024)}MB exceeds limit of {max_bytes // (1024*1024)}MB",
+            status_code=413,
+        )
+
+
 class UnsupportedFileTypeError(InfoRAGError):
     def __init__(self, ext: str):
         super().__init__(

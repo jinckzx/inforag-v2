@@ -66,4 +66,5 @@ asyncio_mode = "auto"
 testpaths = ["tests"]
 markers = [
     "integration: integration tests using real RAG + DB (deselect with '-m not integration')",
+    "slow: slow tests requiring heavy dependencies like Docling (deselect with '-m not slow')",
 ]

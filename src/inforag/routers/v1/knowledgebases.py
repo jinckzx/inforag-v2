@@ -10,6 +10,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 
 from inforag.dependencies import get_kb_manager, verify_api_key
 from inforag.exceptions import DocumentNotFoundError
+from inforag.upload_security import sanitize_filename, validate_upload_size
 from inforag.models.common import DeleteResponse
 from inforag.models.documents import (
     BulkDocumentActionRequest,
@@ -297,7 +298,9 @@ async def upload_document_to_kb(
     """Upload a document into a knowledgebase."""
     kb = mgr.get_kb(kb_id)
     content = await file.read()
-    doc_info = await mgr.save_upload(kb, file.filename, content)
+    validate_upload_size(content)
+    safe_name = sanitize_filename(file.filename)
+    doc_info = await mgr.save_upload(kb, safe_name, content)
 
     return DocumentUploadResponse(
         id=doc_info["id"],

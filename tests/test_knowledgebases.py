@@ -37,6 +37,10 @@ class MockKBManager(KnowledgebaseManager):
         self._next_doc_id = f"doc-{num:012x}"
         return doc_id
 
+    def start_processing(self, kb, doc_id: str, file_path: str, parse_method: str = "auto") -> None:
+        """No-op: avoids asyncio.create_task() which hangs TestClient."""
+        pass
+
 
 # ---------------------------------------------------------------------------
 # Fixtures

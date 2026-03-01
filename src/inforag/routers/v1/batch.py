@@ -5,6 +5,7 @@ from typing import Optional
 from fastapi import APIRouter, Depends, File, Query, UploadFile
 
 from inforag.dependencies import get_kb_manager, verify_api_key
+from inforag.upload_security import sanitize_filename, validate_upload_size
 from inforag.models.batch import (
     BatchDocumentInfo,
     BatchListItem,
@@ -40,11 +41,13 @@ async def batch_upload(
     """
     kb = mgr.get_kb(kb_id)
 
-    # Read all files into memory
+    # Read all files into memory with size and name validation
     file_data = []
     for f in files:
         content = await f.read()
-        file_data.append((f.filename, content))
+        validate_upload_size(content)
+        safe_name = sanitize_filename(f.filename)
+        file_data.append((safe_name, content))
 
     batch = await mgr.create_batch_upload(kb, file_data)
 

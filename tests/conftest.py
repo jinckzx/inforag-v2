@@ -63,6 +63,10 @@ class MockRAGService(RAGService):
     async def initialize(self):
         pass
 
+    def start_processing(self, doc_id: str, file_path: str, **kwargs) -> None:
+        """No-op: avoids asyncio.create_task() which hangs TestClient."""
+        pass
+
 
 class MockGraphStorage:
     """In-memory graph storage for testing."""
