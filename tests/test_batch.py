@@ -423,6 +423,37 @@ class TestBatchList:
 # ---------------------------------------------------------------------------
 
 
+class TestBatchFileLimit:
+    def test_batch_exceeding_limit_returns_400(self, batch_client, sample_pdf_bytes):
+        kb_id = _create_kb(batch_client, "Limit KB")
+        with patch("inforag.routers.v1.batch.settings") as mock_settings:
+            mock_settings.max_batch_files = 3
+            resp = batch_client.post(
+                f"/api/v1/knowledgebases/{kb_id}/batches",
+                files=[
+                    ("files", (f"doc{i}.pdf", sample_pdf_bytes, "application/pdf"))
+                    for i in range(4)
+                ],
+            )
+            assert resp.status_code == 400
+            assert resp.json()["error"]["code"] == "BATCH_TOO_LARGE"
+
+    def test_batch_at_limit_returns_201(self, batch_client, sample_pdf_bytes):
+        kb_id = _create_kb(batch_client, "AtLimit KB")
+        with patch("inforag.routers.v1.batch.settings") as mock_settings:
+            mock_settings.max_batch_files = 3
+            mock_settings.max_upload_size_mb = 10
+            resp = batch_client.post(
+                f"/api/v1/knowledgebases/{kb_id}/batches",
+                files=[
+                    ("files", (f"doc{i}.pdf", sample_pdf_bytes, "application/pdf"))
+                    for i in range(3)
+                ],
+            )
+            assert resp.status_code == 201
+            assert resp.json()["total_documents"] == 3
+
+
 class TestBatchIsolation:
     def test_batch_in_kb_a_not_visible_in_kb_b(self, batch_client, sample_pdf_bytes):
         """Batches from one KB should not appear in another KB."""

@@ -71,8 +71,8 @@ async def kb_graph_labels(
 ):
     """List all entity labels/types in the KB's graph."""
     kb = mgr.get_kb(kb_id)
-    stats = await mgr.get_graph_stats(kb)
-    return LabelResponse(labels=list(stats.get("entity_types", {}).keys()))
+    labels = await mgr.get_graph_labels(kb)
+    return LabelResponse(labels=labels)
 
 
 @router.get(
@@ -89,11 +89,9 @@ async def kb_popular_labels(
 ):
     """Labels sorted by node count (most common first) within a KB."""
     kb = mgr.get_kb(kb_id)
-    stats = await mgr.get_graph_stats(kb)
-    entity_types = stats.get("entity_types", {})
-    sorted_types = sorted(entity_types.items(), key=lambda x: x[1], reverse=True)[:limit]
+    popular = await mgr.get_popular_labels(kb, limit=limit)
     return PopularLabelsResponse(
-        labels=[PopularLabelItem(label=k, count=v) for k, v in sorted_types]
+        labels=[PopularLabelItem(label=p["label"], count=p["count"]) for p in popular]
     )
 
 

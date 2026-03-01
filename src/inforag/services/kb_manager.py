@@ -50,7 +50,8 @@ class KBInstance:
     """
 
     def __init__(self, kb_id: str, name: str, description: str, base_dir: Path,
-                 created_at: datetime, updated_at: datetime):
+                 created_at: datetime, updated_at: datetime,
+                 max_concurrent_processing: int = 5):
         self.kb_id = kb_id
         self.name = name
         self.description = description
@@ -60,6 +61,9 @@ class KBInstance:
         self.rag: Optional[RAGAnything] = None
         self._initialized = False
         self._processing_tasks: dict[str, asyncio.Task] = {}
+        self._processing_semaphore = asyncio.Semaphore(max_concurrent_processing)
+        self._graph_stats_cache: Optional[dict] = None
+        self._graph_stats_cache_time: float = 0.0
 
     # Legacy compat property kept for tests
     @property
@@ -97,6 +101,8 @@ class KnowledgebaseManager:
         self._kbs: dict[str, KBInstance] = {}
         self._shared_parser: Optional[Any] = None
         self._lock = asyncio.Lock()
+        # LRU tracking for loaded KB RAG instances
+        self._loaded_order: collections.OrderedDict[str, bool] = collections.OrderedDict()
         # In-memory fallback for when no DB is available (tests, legacy mode).
         # Bounded to prevent unbounded growth in long-running processes.
         self._mem_batches: collections.OrderedDict[str, dict[str, Any]] = collections.OrderedDict()
@@ -141,6 +147,7 @@ class KnowledgebaseManager:
                         base_dir=base_dir,
                         created_at=row.created_at,
                         updated_at=row.updated_at,
+                        max_concurrent_processing=self.settings.max_concurrent_processing,
                     )
                     logger.info("Loaded knowledgebase: %s (%s)", row.name, row.id)
 
@@ -182,14 +189,53 @@ class KnowledgebaseManager:
 
     # --- RAG initialization ---
 
+    def _touch_kb(self, kb_id: str) -> None:
+        """Mark a KB as recently used (move to end of LRU order)."""
+        if kb_id in self._loaded_order:
+            self._loaded_order.move_to_end(kb_id)
+
+    async def _evict_lru_kb(self) -> None:
+        """Evict the least recently used KB that has no active processing tasks.
+
+        Called before initializing a new KB when at capacity.
+        """
+        for kb_id in list(self._loaded_order):
+            kb = self._kbs.get(kb_id)
+            if kb is None:
+                self._loaded_order.pop(kb_id, None)
+                continue
+            # Skip KBs with active processing tasks
+            active = [t for t in kb._processing_tasks.values() if not t.done()]
+            if active:
+                continue
+            # Evict this KB's RAG instance
+            logger.info("Evicting KB RAG instance: %s (%s)", kb.name, kb_id)
+            if kb.rag is not None:
+                try:
+                    await kb.rag.finalize_storages()
+                except Exception:
+                    pass
+            kb.rag = None
+            kb._initialized = False
+            kb._graph_stats_cache = None
+            self._loaded_order.pop(kb_id, None)
+            return
+
     async def _ensure_rag_initialized(self, kb: KBInstance) -> None:
         """Lazily initialize the RAGAnything instance for a KB."""
         if kb._initialized:
+            self._touch_kb(kb.kb_id)
             return
 
         async with self._lock:
             if kb._initialized:
+                self._touch_kb(kb.kb_id)
                 return
+
+            # Evict LRU KB if at capacity
+            max_loaded = self.settings.max_loaded_kbs
+            if max_loaded > 0 and len(self._loaded_order) >= max_loaded:
+                await self._evict_lru_kb()
 
             kb.working_dir.mkdir(parents=True, exist_ok=True)
             kb.upload_dir.mkdir(parents=True, exist_ok=True)
@@ -239,6 +285,7 @@ class KnowledgebaseManager:
                     f"Failed to initialize RAG for KB {kb.kb_id}: {result.get('error', 'unknown')}"
                 )
             kb._initialized = True
+            self._loaded_order[kb.kb_id] = True
             logger.info("Initialized RAG for KB: %s", kb.kb_id)
 
     # --- KB CRUD ---
@@ -266,6 +313,7 @@ class KnowledgebaseManager:
         kb = KBInstance(
             kb_id=kb_id, name=name, description=description,
             base_dir=base_dir, created_at=now, updated_at=now,
+            max_concurrent_processing=self.settings.max_concurrent_processing,
         )
         self._kbs[kb_id] = kb
 
@@ -338,6 +386,7 @@ class KnowledgebaseManager:
                 await session.commit()
 
         del self._kbs[kb_id]
+        self._loaded_order.pop(kb_id, None)
 
         if kb.base_dir.exists():
             shutil.rmtree(kb.base_dir, ignore_errors=True)
@@ -405,85 +454,93 @@ class KnowledgebaseManager:
         content into RAGAnything via ``insert_content_list``.  This
         bypasses RAGAnything's hardcoded DoclingParser/MineruParser
         selection in its own ``parse_document`` method.
+
+        A per-KB semaphore limits how many documents process concurrently.
+        Tasks are created immediately for tracking but block here until
+        a slot is available.
         """
-        await self._ensure_rag_initialized(kb)
+        async with kb._processing_semaphore:
+            await self._ensure_rag_initialized(kb)
 
-        # Atomically claim the document for processing (distributed lock).
-        # If another pod already claimed it, skip processing silently.
-        if self._db is not None:
-            async with self._get_session() as session:
-                repo = DocumentRepository(session)
-                rows_updated = await repo.claim_for_processing(doc_id, expected_status="uploaded")
-                await session.commit()
-            if rows_updated == 0:
-                logger.info(
-                    "KB %s: document %s already claimed by another worker, skipping",
-                    kb.kb_id, doc_id,
-                )
+            # Atomically claim the document for processing (distributed lock).
+            # If another pod already claimed it, skip processing silently.
+            if self._db is not None:
+                async with self._get_session() as session:
+                    repo = DocumentRepository(session)
+                    rows_updated = await repo.claim_for_processing(doc_id, expected_status="uploaded")
+                    await session.commit()
+                if rows_updated == 0:
+                    logger.info(
+                        "KB %s: document %s already claimed by another worker, skipping",
+                        kb.kb_id, doc_id,
+                    )
+                    kb._processing_tasks.pop(doc_id, None)
+                    return
+
+            try:
+                logger.info("KB %s: processing document %s", kb.kb_id, doc_id)
+
+                ext = Path(file_path).suffix.lower()
+
+                # Plain text / markdown / CSV — read directly, skip heavy parser.
+                if ext in (".txt", ".md", ".csv"):
+                    text = await asyncio.to_thread(Path(file_path).read_text, "utf-8")
+                    if not text.strip():
+                        raise ValueError(f"Empty file: {file_path}")
+                    logger.info(
+                        "KB %s: direct text insert for %s (%d chars)",
+                        kb.kb_id, file_path, len(text),
+                    )
+                    await kb.rag.lightrag.ainsert(text, ids=doc_id)
+                else:
+                    # Step 1: Parse with our HybridParser (runs in a thread
+                    # because PaddleOCR / Docling parsing is CPU-heavy).
+                    if self._shared_parser is None:
+                        self._shared_parser = self._create_parser()
+                    content_list = await asyncio.to_thread(
+                        self._shared_parser.parse_document,
+                        file_path,
+                        parse_method,
+                        str(kb.parser_output_dir),
+                    )
+
+                    if not content_list:
+                        raise ValueError(f"Parsing returned no content for {file_path}")
+
+                    logger.info(
+                        "KB %s: parsed %d content blocks from %s",
+                        kb.kb_id, len(content_list), file_path,
+                    )
+
+                    # Step 2: Insert pre-parsed content into RAGAnything.
+                    await kb.rag.insert_content_list(
+                        content_list=content_list,
+                        file_path=file_path,
+                        doc_id=doc_id,
+                    )
+
+                logger.info("KB %s: document %s processed", kb.kb_id, doc_id)
+
+                # Invalidate graph stats cache after new content insertion
+                kb._graph_stats_cache = None
+
+                # Update status to ready in DB
+                if self._db is not None:
+                    async with self._get_session() as session:
+                        repo = DocumentRepository(session)
+                        await repo.update_status(doc_id, "ready")
+                        await session.commit()
+            except Exception as e:
+                logger.error("KB %s: document %s failed: %s", kb.kb_id, doc_id, e)
+                # Update status to failed in DB
+                if self._db is not None:
+                    async with self._get_session() as session:
+                        repo = DocumentRepository(session)
+                        await repo.update_status(doc_id, "failed", error_message=str(e))
+                        await session.commit()
+                raise
+            finally:
                 kb._processing_tasks.pop(doc_id, None)
-                return
-
-        try:
-            logger.info("KB %s: processing document %s", kb.kb_id, doc_id)
-
-            ext = Path(file_path).suffix.lower()
-
-            # Plain text / markdown / CSV — read directly, skip heavy parser.
-            if ext in (".txt", ".md", ".csv"):
-                text = await asyncio.to_thread(Path(file_path).read_text, "utf-8")
-                if not text.strip():
-                    raise ValueError(f"Empty file: {file_path}")
-                logger.info(
-                    "KB %s: direct text insert for %s (%d chars)",
-                    kb.kb_id, file_path, len(text),
-                )
-                await kb.rag.lightrag.ainsert(text, ids=doc_id)
-            else:
-                # Step 1: Parse with our HybridParser (runs in a thread
-                # because PaddleOCR / Docling parsing is CPU-heavy).
-                if self._shared_parser is None:
-                    self._shared_parser = self._create_parser()
-                content_list = await asyncio.to_thread(
-                    self._shared_parser.parse_document,
-                    file_path,
-                    parse_method,
-                    str(kb.parser_output_dir),
-                )
-
-                if not content_list:
-                    raise ValueError(f"Parsing returned no content for {file_path}")
-
-                logger.info(
-                    "KB %s: parsed %d content blocks from %s",
-                    kb.kb_id, len(content_list), file_path,
-                )
-
-                # Step 2: Insert pre-parsed content into RAGAnything.
-                await kb.rag.insert_content_list(
-                    content_list=content_list,
-                    file_path=file_path,
-                    doc_id=doc_id,
-                )
-
-            logger.info("KB %s: document %s processed", kb.kb_id, doc_id)
-
-            # Update status to ready in DB
-            if self._db is not None:
-                async with self._get_session() as session:
-                    repo = DocumentRepository(session)
-                    await repo.update_status(doc_id, "ready")
-                    await session.commit()
-        except Exception as e:
-            logger.error("KB %s: document %s failed: %s", kb.kb_id, doc_id, e)
-            # Update status to failed in DB
-            if self._db is not None:
-                async with self._get_session() as session:
-                    repo = DocumentRepository(session)
-                    await repo.update_status(doc_id, "failed", error_message=str(e))
-                    await session.commit()
-            raise
-        finally:
-            kb._processing_tasks.pop(doc_id, None)
 
     def start_processing(self, kb: KBInstance, doc_id: str, file_path: str, parse_method: str = "auto") -> None:
         """Fire-and-forget document processing."""
@@ -1289,7 +1346,14 @@ class KnowledgebaseManager:
     # --- KB-scoped Graph Operations ---
 
     async def get_graph_stats(self, kb: KBInstance) -> dict[str, Any]:
-        """Get knowledge graph statistics for a KB."""
+        """Get knowledge graph statistics for a KB (cached for 60s)."""
+        import time
+
+        if kb._graph_stats_cache is not None:
+            age = time.monotonic() - kb._graph_stats_cache_time
+            if age < 60:
+                return kb._graph_stats_cache
+
         await self._ensure_rag_initialized(kb)
         kg = kb.rag.lightrag.chunk_entity_relation_graph
 
@@ -1302,11 +1366,14 @@ class KnowledgebaseManager:
             et = node.get("entity_type", "unknown")
             entity_types[et] = entity_types.get(et, 0) + 1
 
-        return {
+        stats = {
             "node_count": len(nodes),
             "edge_count": len(edges),
             "entity_types": entity_types,
         }
+        kb._graph_stats_cache = stats
+        kb._graph_stats_cache_time = time.monotonic()
+        return stats
 
     async def get_graph_data(self, kb: KBInstance, max_nodes: int = 1000) -> dict[str, Any]:
         """Get graph nodes and edges for a KB."""
@@ -1347,34 +1414,36 @@ class KnowledgebaseManager:
         }
 
     async def get_entity(self, kb: KBInstance, entity_name: str) -> Optional[dict[str, Any]]:
-        """Get a single entity and its connections from a KB's graph."""
+        """Get a single entity and its connections from a KB's graph.
+
+        Uses get_node_edges() for O(degree) lookup instead of scanning all edges.
+        """
         await self._ensure_rag_initialized(kb)
         kg = kb.rag.lightrag.chunk_entity_relation_graph
         node_data = await kg.get_node(entity_name)
         if not node_data:
             return None
 
-        # get_all_edges() returns list[dict] with 'source', 'target', etc.
-        all_edges = await kg.get_all_edges()
+        # get_node_edges() returns edges for this specific node — O(degree) vs O(E)
+        node_edges = await kg.get_node_edges(entity_name)
         neighbors = []
         edges = []
-        for edge in all_edges:
+        for edge in node_edges:
             src, tgt = edge.get("source"), edge.get("target")
-            if src == entity_name or tgt == entity_name:
-                edges.append({
-                    "source": src,
-                    "target": tgt,
-                    "keywords": edge.get("keywords"),
-                    "weight": edge.get("weight", 1.0),
+            edges.append({
+                "source": src,
+                "target": tgt,
+                "keywords": edge.get("keywords"),
+                "weight": edge.get("weight", 1.0),
+            })
+            neighbor_id = tgt if src == entity_name else src
+            neighbor_data = await kg.get_node(neighbor_id)
+            if neighbor_data:
+                neighbors.append({
+                    "id": neighbor_id,
+                    "entity_type": neighbor_data.get("entity_type"),
+                    "description": neighbor_data.get("description"),
                 })
-                neighbor_id = tgt if src == entity_name else src
-                neighbor_data = await kg.get_node(neighbor_id)
-                if neighbor_data:
-                    neighbors.append({
-                        "id": neighbor_id,
-                        "entity_type": neighbor_data.get("entity_type"),
-                        "description": neighbor_data.get("description"),
-                    })
 
         return {
             "entity": {
@@ -1392,6 +1461,28 @@ class KnowledgebaseManager:
         await self._ensure_rag_initialized(kb)
         kg = kb.rag.lightrag.chunk_entity_relation_graph
         return await kg.has_node(entity_name)
+
+    async def get_graph_labels(self, kb: KBInstance) -> list[str]:
+        """Get all entity labels/types using native storage method."""
+        await self._ensure_rag_initialized(kb)
+        kg = kb.rag.lightrag.chunk_entity_relation_graph
+        if hasattr(kg, "get_all_labels"):
+            return await kg.get_all_labels()
+        # Fallback: compute from stats
+        stats = await self.get_graph_stats(kb)
+        return list(stats.get("entity_types", {}).keys())
+
+    async def get_popular_labels(self, kb: KBInstance, limit: int = 20) -> list[dict[str, Any]]:
+        """Get popular entity labels using native storage method."""
+        await self._ensure_rag_initialized(kb)
+        kg = kb.rag.lightrag.chunk_entity_relation_graph
+        if hasattr(kg, "get_popular_labels"):
+            return await kg.get_popular_labels(limit=limit)
+        # Fallback: compute from cached stats
+        stats = await self.get_graph_stats(kb)
+        entity_types = stats.get("entity_types", {})
+        sorted_types = sorted(entity_types.items(), key=lambda x: x[1], reverse=True)[:limit]
+        return [{"label": k, "count": v} for k, v in sorted_types]
 
     # --- Multi-KB Query ---
 

@@ -4,7 +4,9 @@ from typing import Optional
 
 from fastapi import APIRouter, Depends, File, Query, UploadFile
 
+from inforag.config import settings
 from inforag.dependencies import get_kb_manager, verify_api_key
+from inforag.exceptions import BatchTooLargeError
 from inforag.upload_security import sanitize_filename, validate_upload_size
 from inforag.models.batch import (
     BatchDocumentInfo,
@@ -39,6 +41,9 @@ async def batch_upload(
     Accepts multiple files in a single request. Returns a batch_id
     that can be used to track processing progress.
     """
+    if len(files) > settings.max_batch_files:
+        raise BatchTooLargeError(count=len(files), max_count=settings.max_batch_files)
+
     kb = mgr.get_kb(kb_id)
 
     # Read all files into memory with size and name validation

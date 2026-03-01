@@ -127,6 +127,29 @@ class MockGraphStorage:
     async def has_node(self, node_id: str):
         return node_id in self._nodes
 
+    async def get_node_edges(self, node_id: str):
+        """Return edges connected to a specific node — O(degree)."""
+        result = []
+        for src, tgt in self._edges:
+            if src == node_id or tgt == node_id:
+                result.append(
+                    {"source": src, "target": tgt, **self._edge_data.get((src, tgt), {})}
+                )
+        return result
+
+    async def get_all_labels(self):
+        """Return all unique entity type labels."""
+        return list({v.get("entity_type", "unknown") for v in self._nodes.values()})
+
+    async def get_popular_labels(self, limit: int = 20):
+        """Return labels sorted by count, most popular first."""
+        counts: dict[str, int] = {}
+        for v in self._nodes.values():
+            et = v.get("entity_type", "unknown")
+            counts[et] = counts.get(et, 0) + 1
+        sorted_items = sorted(counts.items(), key=lambda x: x[1], reverse=True)[:limit]
+        return [{"label": k, "count": v} for k, v in sorted_items]
+
 
 class MockDocStatusStorage:
     """In-memory doc status storage for testing."""

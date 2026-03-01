@@ -120,6 +120,15 @@ class MetadataFieldAlreadyExistsError(InfoRAGError):
         )
 
 
+class BatchTooLargeError(InfoRAGError):
+    def __init__(self, count: int, max_count: int):
+        super().__init__(
+            code="BATCH_TOO_LARGE",
+            message=f"Batch contains {count} files, exceeding the limit of {max_count}",
+            status_code=400,
+        )
+
+
 class AuthenticationError(InfoRAGError):
     def __init__(self):
         super().__init__(

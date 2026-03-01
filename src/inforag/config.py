@@ -54,6 +54,9 @@ class Settings(BaseSettings):
 
     # Upload limits
     max_upload_size_mb: int = 10  # Max single file upload size in MB
+    max_batch_files: int = 50  # Max files per batch upload request
+    max_concurrent_processing: int = 5  # Max concurrent doc processing tasks per KB
+    max_loaded_kbs: int = 0  # Max loaded KB RAG instances in memory (0 = unlimited)
 
     # Server
     host: str = "0.0.0.0"
