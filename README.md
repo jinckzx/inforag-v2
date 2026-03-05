@@ -54,6 +54,8 @@ Key settings in `.env`:
 |----------|---------|-------------|
 | `LLM_API_KEY` | _(required)_ | OpenAI-compatible API key |
 | `LLM_MODEL` | `gpt-4o-mini` | LLM model for generation |
+| `VISION_MODEL` | `gpt-4o-mini` | Vision-language model for image understanding |
+| `VISION_API_KEY` | _(same as LLM)_ | API key for vision model |
 | `EMBEDDING_MODEL` | `text-embedding-3-small` | Embedding model |
 | `DATABASE_URL` | `sqlite+aiosqlite:///./inforag.db` | SQLite or PostgreSQL |
 | `VECTOR_STORAGE` | `NanoVectorDBStorage` | Vector DB backend (see below) |
@@ -61,6 +63,10 @@ Key settings in `.env`:
 | `KV_STORAGE` | `JsonKVStorage` | KV storage backend (see below) |
 | `DOC_STATUS_STORAGE` | `JsonDocStatusStorage` | Doc status storage backend (see below) |
 | `PARSER` | `auto` | Parser mode: `auto`, `simple`, or `advanced` (see below) |
+| `MAX_UPLOAD_SIZE_MB` | `10` | Max single file upload size in MB |
+| `MAX_BATCH_FILES` | `50` | Max files per batch upload request |
+| `MAX_CONCURRENT_PROCESSING` | `5` | Max concurrent doc processing tasks per KB |
+| `MAX_LOADED_KBS` | `0` | Max loaded KB RAG instances in memory (0 = unlimited) |
 | `API_KEY` | _(empty = no auth)_ | Optional API key for authentication |
 | `PORT` | `8000` | Server port |
 
@@ -256,6 +262,37 @@ Returns `scaling_ready: true` when all 4 dimensions use remote backends. Also in
 - **Distributed document lock** — Atomic database claim prevents two pods from processing the same document simultaneously
 - **UUID-based IDs** — Globally unique IDs (no per-process counters) eliminate ID collisions across pods
 
+## Enterprise Scaling
+
+InfoRAG includes several features designed for production deployments handling hundreds to thousands of documents per knowledgebase.
+
+### Upload Security
+
+- **File size limits** — Each uploaded file is validated against `MAX_UPLOAD_SIZE_MB` (default 10MB). Oversized files are rejected with a `413 FILE_TOO_LARGE` error before any processing begins.
+- **Filename sanitization** — Uploaded filenames are sanitized to prevent path traversal and injection attacks. Directory components, `..` sequences, and unsafe characters are stripped. Both POSIX and Windows path separators are handled.
+- **Batch file count limit** — Batch uploads are capped at `MAX_BATCH_FILES` (default 50) files per request. Exceeding the limit returns a `400 BATCH_TOO_LARGE` error before reading any file content.
+
+### Processing Concurrency
+
+Each knowledgebase uses an `asyncio.Semaphore` to limit concurrent document processing tasks. Controlled by `MAX_CONCURRENT_PROCESSING` (default 5). Background tasks are created immediately (for tracking) but throttle at the semaphore before doing real work. This prevents a large batch upload from overwhelming LLM/embedding API rate limits.
+
+### Graph Stats Caching
+
+Graph statistics (`GET /{kb_id}/graph/stats`) are cached per-KB with a 60-second TTL. The cache is automatically invalidated when new documents are processed. Entity edge lookups use indexed `get_node_edges()` (O(degree)) instead of scanning all edges (O(E)).
+
+### KB Memory Eviction (LRU)
+
+When `MAX_LOADED_KBS` is set to a positive number, InfoRAG limits how many knowledgebase RAG instances are loaded in memory simultaneously. Least-recently-used instances are evicted when the limit is reached and a new KB needs initialization.
+
+- **LRU tracking** — Every KB access (query, process, graph operation) marks the KB as recently used
+- **Active-task protection** — KBs with in-progress processing tasks are never evicted
+- **Lazy re-initialization** — Evicted KBs are automatically re-loaded on next access
+- **Default: unlimited** — Set to `0` (default) to disable eviction and keep all KBs loaded
+
+## Retrieval Pipeline
+
+For a deep-dive into how documents are parsed, ingested, and queried — including the three-layer architecture (HybridParser → RAGAnything → LightRAG), VLM usage, and PaddleOCR's CV capabilities — see [`docs/retrieval-pipeline.md`](docs/retrieval-pipeline.md).
+
 ## API Reference
 
 44 endpoints organized into 9 groups. KB is the foundational construct — all document, query, and graph operations are KB-scoped. Full interactive docs at `/docs`.
@@ -395,7 +432,7 @@ Install driver: `pip install -e ".[pg]"`
 ```bash
 pip install -e ".[dev]"
 
-# All tests (350+ unit + 26 integration)
+# All tests (352 unit + 26 integration + 40 E2E)
 python -m pytest tests/ -v
 
 # Unit tests only (fast, no real RAG init)
@@ -408,7 +445,7 @@ python -m pytest tests/integration/ -v
 python scripts/e2e_test.py
 ```
 
-350+ tests covering all KB-scoped endpoints, DB operations, metadata, knowledge graph, vector/storage backends, horizontal scaling, distributed locking, auth, parsers (pdfplumber tables, pypdf fallback, simple + advanced + auto modes), RAG initialization, KB lifecycle, and document processing.
+352+ unit tests covering all KB-scoped endpoints, DB operations, metadata, knowledge graph, vector/storage backends, horizontal scaling, distributed locking, auth, parsers (pdfplumber tables, pypdf fallback, simple + advanced + auto modes), upload security, batch limits, graph optimization, RAG initialization, KB lifecycle, and document processing.
 
 ### Lint
 
@@ -425,6 +462,7 @@ src/inforag/
   dependencies.py      # Dependency injection
   exceptions.py        # Custom exceptions
   vector_backends.py   # Vector DB backend registry (backward compat)
+  upload_security.py   # File size validation & filename sanitization
   storage_backends.py  # All 4 storage dimension registries
   db/                  # Database layer (SQLAlchemy 2.0 async)
     engine.py          # Connection management
@@ -439,9 +477,11 @@ src/inforag/
   middleware/          # Request ID middleware
 tests/
   conftest.py          # Unit test fixtures (MockRAGService, MockKBManager)
-  test_*.py            # 16 unit test files (350+ tests)
+  test_*.py            # 15 unit test files (352+ tests)
   integration/         # 26 integration tests (real RAG + DB, mocked LLM)
 scripts/
   e2e_test.py          # 40-test E2E suite against live server
   pg_schema.sql        # PostgreSQL DDL
+docs/
+  retrieval-pipeline.md  # Deep-dive: parsing → ingestion → retrieval pipeline
 ```
