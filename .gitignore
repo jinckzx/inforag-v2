@@ -47,3 +47,6 @@ scripts/e2e_test.sh
 .DS_Store
 Thumbs.db
 nul
+CLAUDE.md
+.gitignore
+.claude/settings.local.json
