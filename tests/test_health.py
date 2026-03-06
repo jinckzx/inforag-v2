@@ -20,7 +20,7 @@ class TestHealth:
         data = client.get("/api/v1/health").json()
         assert "parser" in data["components"]
         assert data["components"]["parser"]["status"] == "ok"
-        assert data["components"]["parser"]["type"] == "hybrid"
+        assert data["components"]["parser"]["type"] == "text"
 
     def test_readiness_returns_ready(self, client):
         resp = client.get("/api/v1/health/ready")
@@ -33,7 +33,7 @@ class TestConfig:
         assert resp.status_code == 200
         data = resp.json()
         assert "version" in data
-        assert data["parser"] == "hybrid"
+        assert data["parser"] == "text"
 
     def test_config_contains_model_info(self, client):
         data = client.get("/api/v1/config").json()
@@ -50,7 +50,7 @@ class TestConfig:
         resp = client.get("/api/v1/config/parsers")
         assert resp.status_code == 200
         data = resp.json()
-        assert data["parser"] == "hybrid"
+        assert data["parser"] == "text"
         assert "routing" in data
         assert "ppstructure" in data["routing"]
         assert "docling" in data["routing"]

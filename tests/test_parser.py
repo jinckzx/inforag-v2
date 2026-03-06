@@ -1,4 +1,4 @@
-"""Tests for HybridParser routing logic (advanced, simple, auto modes).
+"""Tests for HybridParser routing logic (external-ocr, text, mode aliases).
 
 Unit tests only — mock-based routing verification (no real parsers needed).
 Docling integration tests live in test_docling.py.
@@ -11,13 +11,13 @@ import pytest
 
 
 class TestHybridParserRouting:
-    """Test that HybridParser routes files to the correct backend (advanced mode)."""
+    """Test that HybridParser routes files to the correct backend (external-ocr mode)."""
 
     @pytest.fixture
     def hybrid_parser(self):
         from inforag.parser.hybrid_parser import HybridParser
 
-        parser = HybridParser(mode="advanced")
+        parser = HybridParser(mode="external-ocr")
         # Mock the internal parsers to avoid needing real installations
         parser._paddle = MagicMock()
         parser._paddle.check_installation.return_value = True
@@ -87,7 +87,7 @@ class TestHybridParserRouting:
 
     def test_get_routing_info(self, hybrid_parser):
         info = hybrid_parser.get_routing_info()
-        assert info["parser"] == "advanced"
+        assert info["parser"] == "external-ocr"
         assert info["paddle_installed"] is True
         assert info["docling_installed"] is True
         assert ".pdf" in info["routing"]["ppstructure"]["formats"]
@@ -103,7 +103,7 @@ class TestDoclingFormats:
     def hybrid_parser(self):
         from inforag.parser.hybrid_parser import HybridParser
 
-        parser = HybridParser(mode="advanced")
+        parser = HybridParser(mode="external-ocr")
         parser._paddle = MagicMock()
         parser._docling = MagicMock()
         parser._paddle.parse_document.return_value = []
@@ -121,14 +121,14 @@ class TestDoclingFormats:
         hybrid_parser._paddle.parse_document.assert_called_once()
 
 
-class TestHybridParserSimpleMode:
-    """Test that mode='simple' always routes to SimpleParser."""
+class TestHybridParserTextMode:
+    """Test that mode='text' always routes to SimpleParser."""
 
     @pytest.fixture
     def parser(self):
         from inforag.parser.hybrid_parser import HybridParser
 
-        p = HybridParser(mode="simple")
+        p = HybridParser(mode="text")
         p._simple = MagicMock()
         p._simple.check_installation.return_value = True
         p._simple.can_handle.return_value = True
@@ -151,114 +151,98 @@ class TestHybridParserSimpleMode:
         parser._simple.parse_document.assert_called_once()
 
     def test_image_routes_to_simple(self, parser):
-        """In simple mode, even images go to simple (which will raise)."""
+        """In text mode, even images go to simple (which will raise)."""
         parser._simple.parse_document.side_effect = Exception("no OCR")
         with pytest.raises(Exception, match="no OCR"):
             parser.parse_document(Path("scan.png"))
 
-    def test_check_installation_simple_mode(self, parser):
+    def test_check_installation_text_mode(self, parser):
         assert parser.check_installation() is True
 
-    def test_check_installation_simple_mode_not_installed(self, parser):
+    def test_check_installation_text_mode_not_installed(self, parser):
         parser._simple.check_installation.return_value = False
         assert parser.check_installation() is False
 
 
-class TestHybridParserAutoMode:
-    """Test auto mode: prefer advanced, fall back to simple."""
+class TestHybridParserModeAliases:
+    """Test that backward-compat aliases are normalized correctly."""
 
-    @pytest.fixture
-    def parser(self):
+    def test_simple_alias_maps_to_text(self):
         from inforag.parser.hybrid_parser import HybridParser
+        p = HybridParser(mode="simple")
+        assert p._mode == "text"
 
+    def test_advanced_alias_maps_to_external_ocr(self):
+        from inforag.parser.hybrid_parser import HybridParser
+        p = HybridParser(mode="advanced")
+        assert p._mode == "external-ocr"
+
+    def test_hybrid_alias_maps_to_external_ocr(self):
+        from inforag.parser.hybrid_parser import HybridParser
+        p = HybridParser(mode="hybrid")
+        assert p._mode == "external-ocr"
+
+    def test_auto_alias_maps_to_text(self):
+        from inforag.parser.hybrid_parser import HybridParser
         p = HybridParser(mode="auto")
-        # Advanced parsers
-        p._paddle = MagicMock()
-        p._paddle.check_installation.return_value = True
-        p._paddle.parse_document.return_value = [{"type": "text", "text": "advanced"}]
-        p._docling = MagicMock()
-        p._docling.check_installation.return_value = True
-        p._docling.parse_document.return_value = [{"type": "text", "text": "docling"}]
-        p._docling.parse_office_doc.return_value = [{"type": "text", "text": "docling office"}]
-        # Simple parser
+        assert p._mode == "text"
+
+    def test_text_mode_unchanged(self):
+        from inforag.parser.hybrid_parser import HybridParser
+        p = HybridParser(mode="text")
+        assert p._mode == "text"
+
+    def test_external_ocr_mode_unchanged(self):
+        from inforag.parser.hybrid_parser import HybridParser
+        p = HybridParser(mode="external-ocr")
+        assert p._mode == "external-ocr"
+
+    def test_auto_alias_routes_to_simple(self):
+        """Auto is aliased to text, so all files route to simple parser."""
+        from inforag.parser.hybrid_parser import HybridParser
+        p = HybridParser(mode="auto")
         p._simple = MagicMock()
         p._simple.check_installation.return_value = True
-        p._simple.can_handle.return_value = True
         p._simple.parse_document.return_value = [{"type": "text", "text": "simple"}]
-        return p
+        p.parse_document(Path("report.pdf"))
+        p._simple.parse_document.assert_called_once()
 
-    def test_prefers_advanced_for_pdf(self, parser):
-        """When paddle is available, PDF uses paddle."""
-        parser.parse_document(Path("report.pdf"))
-        parser._paddle.parse_document.assert_called_once()
-        parser._simple.parse_document.assert_not_called()
+    def test_auto_alias_routing_info_shows_text(self):
+        from inforag.parser.hybrid_parser import HybridParser
+        p = HybridParser(mode="auto")
+        p._simple = MagicMock()
+        p._simple.check_installation.return_value = True
+        info = p.get_routing_info()
+        assert info["parser"] == "text"
 
-    def test_prefers_docling_for_docx(self, parser):
-        """When docling is available, DOCX uses docling."""
-        parser.parse_document(Path("memo.docx"))
-        parser._docling.parse_document.assert_called_once()
-        parser._simple.parse_document.assert_not_called()
 
-    def test_falls_back_to_simple_for_pdf(self, parser):
-        """When paddle not installed, PDF falls back to simple."""
-        parser._paddle.check_installation.return_value = False
-        result_parser, name = parser._get_parser_for_ext(".pdf")
-        assert name == "simple"
+class TestParserModeNormalization:
+    """Test the _normalize_parser_mode function in kb_manager."""
 
-    def test_falls_back_to_simple_for_docx(self, parser):
-        """When docling not installed, DOCX falls back to simple."""
-        parser._docling.check_installation.return_value = False
-        result_parser, name = parser._get_parser_for_ext(".docx")
-        assert name == "simple"
+    def test_simple_to_text(self):
+        from inforag.services.kb_manager import _normalize_parser_mode
+        assert _normalize_parser_mode("simple") == "text"
 
-    def test_falls_back_to_simple_for_xlsx(self, parser):
-        parser._docling.check_installation.return_value = False
-        result_parser, name = parser._get_parser_for_ext(".xlsx")
-        assert name == "simple"
+    def test_advanced_to_external_ocr(self):
+        from inforag.services.kb_manager import _normalize_parser_mode
+        assert _normalize_parser_mode("advanced") == "external-ocr"
 
-    def test_no_fallback_for_images(self, parser):
-        """Images can't fall back to simple (need OCR). Falls through to paddle."""
-        parser._paddle.check_installation.return_value = False
-        result_parser, name = parser._get_parser_for_ext(".png")
-        # Should still return paddle (which will fail on check_installation)
-        assert name == "ppstructure"
+    def test_hybrid_to_external_ocr(self):
+        from inforag.services.kb_manager import _normalize_parser_mode
+        assert _normalize_parser_mode("hybrid") == "external-ocr"
 
-    def test_no_fallback_for_legacy_doc(self, parser):
-        """Legacy .doc can't fall back to simple (need Docling)."""
-        parser._docling.check_installation.return_value = False
-        result_parser, name = parser._get_parser_for_ext(".doc")
-        # Should still return docling (which will fail on access)
-        assert name == "docling"
+    def test_auto_to_text(self):
+        from inforag.services.kb_manager import _normalize_parser_mode
+        assert _normalize_parser_mode("auto") == "text"
 
-    def test_no_fallback_for_html(self, parser):
-        """HTML can't fall back to simple."""
-        parser._docling.check_installation.return_value = False
-        result_parser, name = parser._get_parser_for_ext(".html")
-        assert name == "docling"
-
-    def test_check_installation_all_available(self, parser):
-        assert parser.check_installation() is True
-
-    def test_check_installation_only_simple(self, parser):
-        """Auto mode returns True even with only simple available."""
-        parser._paddle.check_installation.return_value = False
-        parser._docling.check_installation.return_value = False
-        assert parser.check_installation() is True
-
-    def test_check_installation_nothing(self, parser):
-        parser._paddle.check_installation.return_value = False
-        parser._docling.check_installation.return_value = False
-        parser._simple.check_installation.return_value = False
-        assert parser.check_installation() is False
-
-    def test_routing_info_includes_mode(self, parser):
-        info = parser.get_routing_info()
-        assert info["parser"] == "auto"
-        assert "simple_installed" in info
-        assert info["simple_installed"] is True
+    def test_canonical_modes_unchanged(self):
+        from inforag.services.kb_manager import _normalize_parser_mode
+        assert _normalize_parser_mode("text") == "text"
+        assert _normalize_parser_mode("vlm") == "vlm"
+        assert _normalize_parser_mode("auto-vlm") == "auto-vlm"
+        assert _normalize_parser_mode("external-ocr") == "external-ocr"
 
 
 # ═══════════════════════════════════════════════════════════════════════════
 # Docling Integration Tests — Real parsing with actual files
 # ═══════════════════════════════════════════════════════════════════════════
-

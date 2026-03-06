@@ -38,6 +38,13 @@ paddle = [
 docling = [
     "docling>=2.70.0",
 ]
+vlm = [
+    "PyMuPDF>=1.24.0",
+]
+auto-vlm = [
+    "PyMuPDF>=1.24.0",
+    "pdfplumber>=0.11.0",
+]
 pg = [
     "asyncpg>=0.29.0",
 ]

@@ -3,21 +3,26 @@
 Three parser tiers (from lightest to heaviest):
 
 1. **text_direct** — ``.txt``, ``.md``, ``.csv`` handled by kb_manager (no parser)
-2. **simple** — pypdf / python-docx / python-pptx / openpyxl for text extraction
-3. **advanced** — PaddleOCR PP-StructureV3 + Docling for layout, OCR, formulas
+2. **text** — pypdf / python-docx / python-pptx / openpyxl for text extraction
+3. **external-ocr** — PaddleOCR PP-StructureV3 + Docling for layout, OCR, formulas
 
 The ``mode`` constructor parameter controls which tiers are used:
 
-- ``"auto"``     — prefer advanced; fall back to simple if unavailable
-- ``"simple"``   — always use SimpleParser
-- ``"advanced"`` — always use PaddleOCR / Docling (fail if not installed)
+- ``"text"``         — always use SimpleParser (lightweight text extraction)
+- ``"external-ocr"`` — always use PaddleOCR / Docling (fail if not installed)
+
+Backward-compat aliases: ``simple`` → ``text``, ``advanced`` → ``external-ocr``,
+``hybrid`` → ``external-ocr``, ``auto`` → ``text``.
+
+Note: ``vlm`` and ``auto-vlm`` modes are handled by kb_manager directly,
+not by HybridParser.
 
 Install tiers::
 
-    pip install -e ".[simple]"          # simple text extraction
+    pip install -e ".[simple]"          # text extraction
     pip install -e ".[paddle]"          # PaddleOCR for PDFs / images
     pip install -e ".[docling]"         # Docling for Office / HTML
-    pip install -e ".[paddle,docling]"  # full advanced parsing
+    pip install -e ".[paddle,docling]"  # full external-ocr parsing
 
 No GPL dependencies.
 """
@@ -59,14 +64,22 @@ except ImportError:
 class HybridParser(Parser):
     """Multi-tier parser: routes files to the best available backend.
 
-    Routing (``mode="auto"``):
+    Routing (``mode="text"``):
+    - PDF/DOCX/PPTX/XLSX → SimpleParser (text extraction)
 
-    - PDF → PaddleOCR (advanced) → pypdf (simple) → fail
-    - Images → PaddleOCR (advanced) → fail (no simple fallback)
-    - DOCX/PPTX/XLSX → Docling (advanced) → python-docx/pptx/openpyxl (simple) → fail
-    - DOC/PPT/XLS/HTML → Docling (advanced) → fail (no simple fallback)
+    Routing (``mode="external-ocr"``):
+    - PDF/Images → PaddleOCR PP-StructureV3
+    - Office/HTML → Docling
     - TXT/MD/CSV → handled by kb_manager before reaching the parser
     """
+
+    # Backward-compat aliases
+    _MODE_ALIASES: dict[str, str] = {
+        "simple": "text",
+        "advanced": "external-ocr",
+        "hybrid": "external-ocr",
+        "auto": "text",
+    }
 
     DOCLING_FORMATS = {
         ".doc", ".docx", ".ppt", ".pptx", ".xls", ".xlsx",
@@ -76,9 +89,10 @@ class HybridParser(Parser):
     # Formats that SimpleParser can handle as a fallback
     SIMPLE_FALLBACK_FORMATS = {".pdf", ".docx", ".pptx", ".xlsx"}
 
-    def __init__(self, mode: str = "advanced") -> None:
+    def __init__(self, mode: str = "external-ocr") -> None:
         super().__init__()
-        self._mode = mode  # "auto", "simple", or "advanced"
+        # Normalize backward-compat aliases
+        self._mode = self._MODE_ALIASES.get(mode, mode)
         self._paddle: Optional[Any] = None
         self._docling: Optional[Any] = None
         self._simple: Optional[Any] = None
@@ -128,42 +142,13 @@ class HybridParser(Parser):
 
         Raises ``ParserNotAvailableError`` if no parser is available.
         """
-        if self._mode == "simple":
+        if self._mode == "text":
             return self.simple, "simple"
 
-        if self._mode == "advanced":
-            # Pure advanced — no fallback
-            if ext in self.DOCLING_FORMATS:
-                return self.docling, "docling"
-            return self.paddle, "ppstructure"
-
-        # --- auto mode: prefer advanced, fall back to simple ---------------
+        # external-ocr — no fallback
         if ext in self.DOCLING_FORMATS:
-            if self._check_docling():
-                return self.docling, "docling"
-            # Fallback to simple for modern Office XML formats
-            if ext in self.SIMPLE_FALLBACK_FORMATS and self._check_simple_for(ext):
-                logger.info(
-                    "HybridParser auto: Docling not installed, "
-                    "falling back to SimpleParser for %s",
-                    ext,
-                )
-                return self.simple, "simple"
-            # No fallback for .doc/.ppt/.xls/.html — need Docling
-            return self.docling, "docling"  # will raise on access
-
-        # PDF / images → paddle
-        if self._check_paddle():
-            return self.paddle, "ppstructure"
-        # Fallback to simple for PDF only (images need OCR)
-        if ext == ".pdf" and self._check_simple_for(".pdf"):
-            logger.info(
-                "HybridParser auto: PaddleOCR not installed, "
-                "falling back to SimpleParser for PDF",
-            )
-            return self.simple, "simple"
-        # No fallback for images
-        return self.paddle, "ppstructure"  # will raise on access
+            return self.docling, "docling"
+        return self.paddle, "ppstructure"
 
     # -- Parse methods -------------------------------------------------------
 
@@ -261,26 +246,22 @@ class HybridParser(Parser):
 
     def check_installation(self) -> bool:
         """Check if at least one parser backend is available for the mode."""
-        if self._mode == "simple":
+        if self._mode == "text":
             ok = self._check_simple()
             if not ok:
                 logger.warning("SimpleParser libs are not installed")
             return ok
 
+        # external-ocr mode
         paddle_ok = self._check_paddle()
         docling_ok = self._check_docling()
-        simple_ok = self._check_simple()
 
         if not paddle_ok:
             logger.warning("PP-StructureV3 (PaddleOCR) is not installed")
         if not docling_ok:
             logger.warning("Docling is not installed")
 
-        if self._mode == "advanced":
-            return paddle_ok or docling_ok
-
-        # auto mode: any tier counts
-        return paddle_ok or docling_ok or simple_ok
+        return paddle_ok or docling_ok
 
     def _check_paddle(self) -> bool:
         """Check PaddleOCR/paddlex availability without raising."""

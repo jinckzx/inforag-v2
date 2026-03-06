@@ -46,3 +46,4 @@ scripts/e2e_test.sh
 # OS
 .DS_Store
 Thumbs.db
+nul

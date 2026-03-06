@@ -12,19 +12,21 @@ This architecture delivers accuracy through **multi-signal retrieval** (graph + 
 
 ```
 ┌─────────────────────────────────────────────────────────────────────────┐
-│  LAYER 1: PARSING  (HybridParser — CPU only, no AI)                    │
+│  LAYER 1: PARSING  (HybridParser, VLM, or Auto-VLM extraction)          │
 │                                                                         │
-│  Document file → HybridParser → list[dict] content blocks               │
+│  Document file → Parser → list[dict] content blocks                     │
 │                                                                         │
 │  PPStructureV3: PDF/images → text, tables, equations, image paths       │
 │  Docling:       Office/HTML → text, tables                              │
 │  SimpleParser:  PDF/Office  → text, tables (lightweight)                │
+│  VLM Parser:    PDF/images  → vision model extraction → text, tables    │
+│  Auto-VLM:     PDF → per-page routing (pdfplumber or VLM) → text, tbls │
 │  Direct read:   .txt/.md    → raw text (no parser needed)               │
 │                                                                         │
-│  Output: [{"type":"text","text":"..."}, {"type":"image","img_path":"..."}│
-│           {"type":"table","table_body":"..."}, {"type":"equation",...}]  │
+│  Output: [{"type":"text","content":"..."}, {"type":"table","content":"..│
+│           {"type":"image","img_path":"..."}, {"type":"equation",...}]    │
 │                                                                         │
-│  *** NO LLM, NO VLM — pure file extraction ***                         │
+│  *** VLM parser uses vision model; all others are pure file extraction  │
 └─────────────────────────────────────────────────────────────────────────┘
                               │
                     content_list (list[dict])
@@ -79,7 +81,9 @@ This architecture delivers accuracy through **multi-signal retrieval** (graph + 
 
 | Stage | Component | Text LLM | Vision Model (VLM) |
 |-------|-----------|----------|-------------------|
-| **Layer 1: Parsing** | HybridParser | No | No |
+| **Layer 1: Parsing (text/external-ocr)** | HybridParser | No | No |
+| **Layer 1: Parsing (vlm mode)** | VLM extraction | No | **Yes** (text extraction from page images) |
+| **Layer 1: Parsing (auto-vlm mode)** | Per-page routing | No | **Yes** (image pages only) |
 | **Layer 2: Ingestion — text** | LightRAG chunking + entity extraction | Yes (extraction, gleaning, summarization) | No |
 | **Layer 2: Ingestion — images** | ImageModalProcessor | No | **Yes** (image → description) |
 | **Layer 2: Ingestion — tables** | TableModalProcessor | Yes (table analysis) | No |
@@ -91,9 +95,20 @@ This architecture delivers accuracy through **multi-signal retrieval** (graph + 
 
 ## 2. Layer 1: Parsing (HybridParser)
 
-HybridParser does **pure content extraction** — no AI involved. It converts document files into a structured `list[dict]` of content blocks.
+The parsing layer converts document files into structured content blocks. In `text`/`external-ocr` modes, HybridParser does **pure content extraction** with no AI involved. In `vlm` mode, a vision-language model extracts text from all page images. In `auto-vlm` mode, pages are analyzed individually — text-only pages use pdfplumber while image-containing pages use the vision model.
 
-### Parser Routing
+**Backward-compatible aliases:** `simple` → `text`, `advanced` → `external-ocr`, `hybrid` → `external-ocr`, `auto` → `text`
+
+### Parser Routing (text mode)
+
+| File Types | Parser | Engine | AI Used? |
+|------------|--------|--------|----------|
+| `.txt`, `.md`, `.csv` | Direct read | Python file I/O | No — **fast path, bypasses all parsers** |
+| `.pdf` | SimpleParser | pdfplumber (text + tables) | No |
+| Office (`.docx`, `.pptx`, `.xlsx`) | SimpleParser | python-docx/pptx/openpyxl | No |
+| Images, `.doc`, `.html` | Not supported | Error with install hint | N/A |
+
+### Parser Routing (external-ocr mode)
 
 | File Types | Parser | Engine | AI Used? |
 |------------|--------|--------|----------|
@@ -104,6 +119,44 @@ HybridParser does **pure content extraction** — no AI involved. It converts do
 | HTML (`.html`, `.htm`) | DoclingParser | Docling | No LLM/VLM — HTML structure parsing |
 
 **Important distinction**: PaddleOCR uses specialized computer vision models for layout detection (20 categories), table structure recognition, and OCR text extraction. These are **not** LLMs or VLMs — they are small, fast, task-specific CV models that run on CPU.
+
+### Parser Routing (vlm mode)
+
+| File Types | Method | AI Used? |
+|------------|--------|----------|
+| `.txt`, `.md`, `.csv` | Direct read | No — same fast path |
+| `.pdf` | PyMuPDF renders pages → vision model extracts text/tables | **Yes** — VLM per page |
+| Images (`.png`, `.jpg`, `.bmp`, `.tiff`) | Direct → vision model extracts text/tables | **Yes** — VLM per image |
+| Office (`.docx`, `.pptx`, `.xlsx`) | Falls back to text parser | No |
+| `.doc`, `.html`, etc. | Not supported — error with install hint | N/A |
+
+### Parser Routing (auto-vlm mode)
+
+| File Types | Method | AI Used? |
+|------------|--------|----------|
+| `.txt`, `.md`, `.csv` | Direct read | No — same fast path |
+| `.pdf` | Per-page: text-only pages → pdfplumber; image pages → VLM | **Selective** — VLM only for image pages |
+| Images (`.png`, `.jpg`, `.bmp`, `.tiff`) | Direct → vision model extracts text/tables | **Yes** — VLM per image |
+| Office (`.docx`, `.pptx`, `.xlsx`) | Falls back to text parser | No |
+| `.doc`, `.html`, etc. | Not supported — error with install hint | N/A |
+
+**Auto-VLM detection sub-modes** (controlled by `AUTO_VLM_DETECTION` env var):
+
+| Sub-mode | Detection Method | Catches |
+|----------|-----------------|---------|
+| `embedded` (default) | pdfplumber `page.images` | Embedded raster images (photos, scanned figures) |
+| `render` | PyMuPDF `get_images()` + `get_drawings()` | Raster images + vector charts/diagrams |
+
+**Auto-VLM processing flow for PDFs:**
+1. Open PDF and analyze each page for images (using detection sub-mode)
+2. Text-only pages → pdfplumber text + table extraction (fast, no API calls)
+3. Image pages → PyMuPDF renders to PNG → vision model extracts text/tables
+4. Merge all content blocks sorted by page index
+5. Insert via RAGAnything's content pipeline
+
+**VLM extraction flow**: Each page image is sent to the configured vision model (e.g., GPT-4o) with an extraction prompt that returns structured JSON containing `text_content` and `tables`. These are converted to standard `type: "text"` and `type: "table"` content blocks, which then flow through LightRAG's full entity extraction pipeline — preserving proper knowledge graph construction.
+
+**Why not pass pages as images to RAGAnything?** RAGAnything's `ImageModalProcessor` generates visual *descriptions* and creates a single entity per image. LightRAG's entity/relationship extraction pipeline never runs on that text. A 20-page clinical PDF would produce 20 generic "Page N (image)" entities instead of proper domain-specific entities with relationships. The VLM parser avoids this by extracting text that feeds into the standard text pipeline.
 
 ### Parser Output Format
 
@@ -120,11 +173,13 @@ All parsers produce the same unified format:
 
 Note: For images, the parser outputs just the **file path** — it does not understand or describe the image content. That happens in Layer 2.
 
-### Three Install Tiers
+### Install Tiers
 
 ```
 pip install -e .                    → text files only (no parser needed)
 pip install -e ".[simple]"          → + PDF/Office text extraction (~2MB)
+pip install -e ".[vlm]"             → + VLM extraction for PDFs/images via vision model (~15MB)
+pip install -e ".[auto-vlm]"        → + auto-vlm per-page hybrid (PyMuPDF + pdfplumber, ~15MB)
 pip install -e ".[paddle,docling]"  → + OCR, layout, tables, formulas (~1GB+)
 ```
 
@@ -157,8 +212,10 @@ The `ImageModalProcessor` takes the saved image file and calls a general-purpose
 
 | Parser Mode | Text/Tables/Formulas Extracted? | Images Extracted? | VLM Called During Ingestion? |
 |-------------|-------------------------------|-------------------|------------------------------|
-| `simple` | Text + tables only (no OCR, no formulas) | No — images ignored | No |
-| `advanced` / `auto` | Yes — full OCR, tables, formulas | Yes — saved to disk as files | Yes — ImageModalProcessor describes them |
+| `text` | Text + tables only (no OCR, no formulas) | No — images ignored | No |
+| `vlm` | Text + tables via vision model | No — text extracted from page images | No (VLM used in Layer 1) |
+| `auto-vlm` | Text pages: pdfplumber; image pages: VLM | No — text extracted from page images | No (VLM used in Layer 1) |
+| `external-ocr` | Yes — full OCR, tables, formulas | Yes — saved to disk as files | Yes — ImageModalProcessor describes them |
 | Text files (`.txt`, `.md`) | Direct read — no parser needed | N/A | No |
 
 ---
@@ -275,7 +332,7 @@ The resulting text description becomes:
 **This is the only place VLM is used during ingestion.** Without this step, images would remain opaque file paths — present in the system but completely invisible to search and retrieval.
 
 **When is this step skipped?**
-- When using `PARSER=simple` — SimpleParser cannot extract images, so no `type: "image"` items exist in the content_list
+- When using `PARSER=text` — SimpleParser cannot extract images, so no `type: "image"` items exist in the content_list
 - When processing text-only files (`.txt`, `.md`, `.csv`) — these take the fast path and bypass parsing entirely
 - When the document has no embedded images
 - When PP-Chart2Table already converted a chart to structured table data — it may be output as `type: "table"` instead of `type: "image"`, going to the TableModalProcessor (text LLM) instead

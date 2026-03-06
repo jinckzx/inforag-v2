@@ -83,7 +83,7 @@ class DocumentRow(Base):
     content_type: Mapped[str | None] = mapped_column(String(100), nullable=True)
     size_bytes: Mapped[int] = mapped_column(BigInteger, default=0, server_default="0")
     status: Mapped[str] = mapped_column(String(20), default="uploaded", server_default="uploaded")
-    parser: Mapped[str] = mapped_column(String(50), default="hybrid", server_default="hybrid")
+    parser: Mapped[str] = mapped_column(String(50), default="text", server_default="text")
     content_length: Mapped[int | None] = mapped_column(Integer, nullable=True)
     chunks_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)

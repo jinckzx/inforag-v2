@@ -27,7 +27,7 @@ class MockRAGService(RAGService):
         self.rag.doc_parser = MagicMock()
         self.rag.doc_parser.check_installation.return_value = True
         self.rag.doc_parser.get_routing_info.return_value = {
-            "parser": "hybrid",
+            "parser": "text",
             "paddle_installed": True,
             "docling_installed": True,
             "routing": {
@@ -191,7 +191,7 @@ def test_settings(tmp_dirs):
         upload_dir=tmp_dirs["upload_dir"],
         parser_output_dir=tmp_dirs["parser_output_dir"],
         kb_storage_dir=tmp_dirs["kb_storage_dir"],
-        parser="hybrid",
+        parser="text",
         api_key="",
         llm_api_key="test-key",
         llm_model="test-model",
@@ -206,7 +206,7 @@ def test_settings_with_auth(tmp_dirs):
         upload_dir=tmp_dirs["upload_dir"],
         parser_output_dir=tmp_dirs["parser_output_dir"],
         kb_storage_dir=tmp_dirs["kb_storage_dir"],
-        parser="hybrid",
+        parser="text",
         api_key="test-secret-key-123",
         llm_api_key="test-key",
         llm_model="test-model",

@@ -51,7 +51,7 @@ class DocumentResponse(BaseModel):
 class DocumentProcessRequest(BaseModel):
     """Options for document processing."""
 
-    parse_method: str = Field(default="auto", description="Parsing method: 'auto', 'paddle', or 'docling'.")
+    parse_method: str = Field(default="auto", description="Parsing method hint: 'auto', 'paddle', or 'docling'.")
     enable_image_processing: bool = Field(default=True, description="Extract and process images from the document.")
     enable_table_processing: bool = Field(default=True, description="Extract and process tables from the document.")
     enable_equation_processing: bool = Field(default=True, description="Extract and process equations from the document.")

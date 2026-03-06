@@ -22,7 +22,7 @@ class DocumentRepository(BaseRepository):
         content_type: str | None = None,
         size_bytes: int = 0,
         status: str = "uploaded",
-        parser: str = "hybrid",
+        parser: str = "text",
         batch_id: str | None = None,
         word_count: int | None = None,
         chunking_mode: str = "general",

@@ -86,7 +86,7 @@ def integration_settings(tmp_path):
         vision_model="test-vision-model",
         vision_api_key="test-vision-key",
         vision_api_base="https://api.test.com/v1",
-        parser="hybrid",
+        parser="text",
         api_key="",
         vector_storage="NanoVectorDBStorage",
     )

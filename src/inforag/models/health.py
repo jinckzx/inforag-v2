@@ -23,10 +23,16 @@ class ReadinessResponse(BaseModel):
 class ParserInfoResponse(BaseModel):
     """Parser installation status and routing rules."""
 
-    parser: str = Field(..., description="Active parser mode: 'auto', 'simple', or 'advanced'.")
+    parser: str = Field(..., description="Active parser mode: 'text', 'vlm', 'auto-vlm', or 'external-ocr'.")
+    # text/external-ocr mode fields
     paddle_installed: bool = Field(default=False, description="Whether PaddleOCR/PPStructure is installed.")
     docling_installed: bool = Field(default=False, description="Whether Docling is installed.")
     simple_installed: bool = Field(default=False, description="Whether simple parser libs (pypdf, python-docx, etc.) are installed.")
+    # vlm/auto-vlm mode fields
+    pymupdf_installed: Optional[bool] = Field(default=None, description="Whether PyMuPDF (fitz) is installed (vlm/auto-vlm modes).")
+    pdfplumber_installed: Optional[bool] = Field(default=None, description="Whether pdfplumber is installed (auto-vlm mode).")
+    text_parser_installed: Optional[bool] = Field(default=None, description="Whether text parser fallback libs are installed (vlm/auto-vlm modes).")
+    detection_mode: Optional[str] = Field(default=None, description="Auto-VLM image detection mode: 'embedded' or 'render' (auto-vlm only).")
     routing: dict[str, Any] = Field(default_factory=dict, description="File-type-to-parser routing rules.")
 
 

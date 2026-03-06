@@ -7,7 +7,7 @@ Built on [FastAPI](https://fastapi.tiangolo.com/) + [LightRAG](https://github.co
 ## Features
 
 - **Multi-Knowledgebase** — Create isolated knowledge bases, each with its own documents, metadata, and RAG engine
-- **Three-Tier Document Parsing** — Text-only (zero deps), simple (pypdf/docx ~2MB), advanced (PaddleOCR+Docling ~1GB+) — auto-selects the best available
+- **Four-Mode Document Parsing** — `text` (lightweight, ~2MB), `vlm` (vision model, ~15MB), `auto-vlm` (per-page hybrid: text + VLM), `external-ocr` (PaddleOCR+Docling, ~1GB+)
 - **6 Query Modes** — local, global, hybrid, naive, mix, bypass
 - **Streaming Responses** — NDJSON streaming for real-time query output
 - **Knowledge Graph** — Per-KB entity/relationship extraction with graph query endpoints
@@ -26,22 +26,49 @@ Built on [FastAPI](https://fastapi.tiangolo.com/) + [LightRAG](https://github.co
 - Python 3.10+
 - An OpenAI-compatible API key (for LLM, embedding, and vision models)
 
-### Installation
+### Step 1: Install
 
 ```bash
-# Clone and install (text files only — .txt, .md, .csv)
+# Clone the repository
 git clone <repo-url> && cd inforag
+
+# Create a virtual environment (recommended)
+python -m venv .venv
+# Windows:
+.venv\Scripts\activate
+# Linux/macOS:
+source .venv/bin/activate
+
+# Install core + dev dependencies
 pip install -e ".[dev]"
-
-# Lightweight parser for PDF/DOCX/PPTX/XLSX text extraction (~2MB)
-pip install -e ".[simple]"
-
-# Advanced parsers (OCR, layout analysis, tables, formulas)
-pip install -e ".[paddle]"   # PaddleOCR for PDFs/images (~1GB+)
-pip install -e ".[docling]"  # Docling for Office/HTML documents
 ```
 
-### Configuration
+This installs all core dependencies including FastAPI, uvicorn, LightRAG, RAGAnything, SQLAlchemy, and the `inforag` CLI command. No separate `requirements.txt` needed — `pyproject.toml` manages everything.
+
+**Add parser support** (pick one or more based on your needs):
+
+```bash
+# Text parser — PDF/DOCX/PPTX/XLSX text extraction (~2MB)
+pip install -e ".[simple]"
+
+# VLM parser — uses vision model for PDF/image extraction (~15MB)
+pip install -e ".[vlm]"
+
+# Auto-VLM parser — per-page hybrid: text pages use pdfplumber, image pages use VLM (~15MB)
+pip install -e ".[auto-vlm]"
+
+# External-OCR parsers (OCR, layout analysis, tables, formulas)
+pip install -e ".[paddle]"   # PaddleOCR for PDFs/images (~1GB+)
+pip install -e ".[docling]"  # Docling for Office/HTML documents
+
+# PostgreSQL support (production)
+pip install -e ".[pg]"
+
+# Combine multiple extras:
+pip install -e ".[simple,vlm,dev]"
+```
+
+### Step 2: Configure
 
 ```bash
 cp .env.example .env
@@ -62,25 +89,58 @@ Key settings in `.env`:
 | `GRAPH_STORAGE` | `NetworkXStorage` | Graph storage backend (see below) |
 | `KV_STORAGE` | `JsonKVStorage` | KV storage backend (see below) |
 | `DOC_STATUS_STORAGE` | `JsonDocStatusStorage` | Doc status storage backend (see below) |
-| `PARSER` | `auto` | Parser mode: `auto`, `simple`, or `advanced` (see below) |
+| `PARSER` | `text` | Parser mode: `text`, `vlm`, `auto-vlm`, or `external-ocr` (see below) |
 | `MAX_UPLOAD_SIZE_MB` | `10` | Max single file upload size in MB |
 | `MAX_BATCH_FILES` | `50` | Max files per batch upload request |
 | `MAX_CONCURRENT_PROCESSING` | `5` | Max concurrent doc processing tasks per KB |
 | `MAX_LOADED_KBS` | `0` | Max loaded KB RAG instances in memory (0 = unlimited) |
 | `API_KEY` | _(empty = no auth)_ | Optional API key for authentication |
+| `HOST` | `0.0.0.0` | Server bind address |
 | `PORT` | `8000` | Server port |
+| `WORKERS` | `1` | Number of uvicorn worker processes |
 
-### Run
+### Step 3: Start the API Server
 
 ```bash
-# Start the server
+# Option 1: Use the CLI command (reads HOST, PORT, WORKERS from .env)
 inforag
 
-# Or directly
+# Option 2: Use uvicorn directly (useful for development)
 python -m uvicorn inforag.main:app --host 0.0.0.0 --port 8000
+
+# Option 3: With auto-reload for development
+python -m uvicorn inforag.main:app --host 0.0.0.0 --port 8000 --reload
+
+# Option 4: Multiple workers for production
+python -m uvicorn inforag.main:app --host 0.0.0.0 --port 8000 --workers 4
+```
+
+### Step 4: Verify
+
+```bash
+# Health check
+curl http://localhost:8000/api/v1/health
+
+# Check parser status
+curl http://localhost:8000/api/v1/config/parsers
+
+# Check storage backends
+curl http://localhost:8000/api/v1/config/storage-backends
 ```
 
 API docs available at: `http://localhost:8000/docs` (Swagger) or `http://localhost:8000/redoc`
+
+### Startup Sequence
+
+When the server starts, it performs the following initialization:
+
+1. **Load configuration** — reads `.env` file via pydantic-settings
+2. **Create directories** — ensures `rag_storage/`, `uploads/`, `parser_output/`, `knowledgebases/` exist
+3. **Initialize database** — connects to SQLite/PostgreSQL, creates tables if missing (no migrations needed)
+4. **Initialize RAG service** — sets up global config and health monitoring
+5. **Initialize KB manager** — loads existing knowledgebases from DB into memory (RAG instances are lazy-loaded on first use)
+6. **Log backend info** — reports vector storage backend and any missing env vars
+7. **Ready** — API starts accepting requests
 
 ## Usage
 
@@ -128,46 +188,70 @@ curl -X POST http://localhost:8000/api/v1/knowledgebases/{kb_id}/query \
 
 ## Document Parsing
 
-InfoRAG uses a **three-tier parser architecture** that auto-selects the best available parser for each document type. Control the behavior with the `PARSER` env var.
+InfoRAG uses a **four-mode parser architecture** controlled by the `PARSER` env var. Old mode names (`auto`, `simple`, `advanced`, `hybrid`) are accepted as backward-compatible aliases.
 
 ### Parser Modes
 
 | `PARSER=` | Behavior |
 |-----------|----------|
-| `auto` (default) | Try advanced parser first, fall back to simple if available |
-| `simple` | Always use lightweight SimpleParser (text extraction only) |
-| `advanced` | Always use PaddleOCR + Docling (fails if not installed) |
+| `text` (default) | Lightweight text extraction via pdfplumber, python-docx, etc. |
+| `vlm` | All PDF pages rendered as images → vision model extracts text/tables |
+| `auto-vlm` | Per-page hybrid: text-only pages use pdfplumber, image-containing pages use VLM |
+| `external-ocr` | PaddleOCR PP-StructureV3 (PDFs/images) + Docling (Office/HTML) |
 
-### Three Install Tiers
+**Backward-compatible aliases:** `simple` → `text`, `advanced` → `external-ocr`, `hybrid` → `external-ocr`, `auto` → `text`
+
+### Install Tiers
 
 ```bash
 pip install -e .                    # Text files only (.txt, .md, .csv)
 pip install -e ".[simple]"          # + PDF/DOCX/PPTX/XLSX text extraction (~2MB)
+pip install -e ".[vlm]"             # + VLM extraction for PDFs/images via vision model (~15MB)
+pip install -e ".[auto-vlm]"        # + Auto-VLM per-page hybrid (PyMuPDF + pdfplumber, ~15MB)
 pip install -e ".[paddle,docling]"  # + OCR, layout analysis, tables, formulas (~1GB+)
 ```
 
 ### Routing by File Type
 
-| File Types | Simple Parser | Advanced Parser |
-|------------|--------------|-----------------|
-| Text (TXT, MD, CSV) | Direct insert (no parser) | Direct insert (no parser) |
-| PDF | pdfplumber (text + tables as markdown) | PaddleOCR PP-StructureV3 (OCR, layout, tables, formulas) |
-| DOCX | python-docx (paragraphs + tables) | Docling (full layout analysis) |
-| PPTX | python-pptx (slide text + tables) | Docling |
-| XLSX | openpyxl (sheets as tables) | Docling |
-| Images (PNG, JPG, BMP, TIFF) | Not supported (needs OCR) | PaddleOCR PP-StructureV3 |
-| Legacy Office (DOC, PPT, XLS) | Not supported | Docling |
-| HTML (HTML, HTM, XHTML) | Not supported | Docling |
+| File Types | Text Parser | VLM Parser | Auto-VLM Parser | External-OCR Parser |
+|------------|------------|------------|-----------------|---------------------|
+| Text (TXT, MD, CSV) | Direct insert | Direct insert | Direct insert | Direct insert |
+| PDF | pdfplumber (text + tables) | Vision model (all pages) | Per-page: pdfplumber or VLM | PaddleOCR PP-StructureV3 |
+| Images (PNG, JPG, BMP, TIFF) | Not supported | Vision model extraction | Vision model extraction | PaddleOCR PP-StructureV3 |
+| DOCX | python-docx | Falls back to text | Falls back to text | Docling |
+| PPTX | python-pptx | Falls back to text | Falls back to text | Docling |
+| XLSX | openpyxl | Falls back to text | Falls back to text | Docling |
+| Legacy Office (DOC, PPT, XLS) | Not supported | Not supported | Not supported | Docling |
+| HTML (HTML, HTM, XHTML) | Not supported | Not supported | Not supported | Docling |
 
-In `auto` mode, formats that the simple parser can't handle (images, legacy Office, HTML) will always use the advanced parser. If neither is available, a clear error message with install hints is returned.
+### VLM Parser Mode
+
+The `vlm` parser mode uses your configured vision model (e.g., GPT-4o) to extract text and tables from document page images. No heavy ML dependencies required — just PyMuPDF (~15MB) for PDF→image conversion.
+
+**How it works:** PDF pages are rendered as images → each page image is sent to the vision model with an extraction prompt → the model returns structured text and tables → content flows through LightRAG's full entity extraction pipeline for proper knowledge graph construction.
+
+**Key advantage:** Handles scanned PDFs, handwritten documents, and complex layouts using any vision-capable LLM. Office docs (`.docx`, `.pptx`, `.xlsx`) automatically fall back to the text parser.
+
+### Auto-VLM Parser Mode
+
+The `auto-vlm` mode provides per-page intelligent routing for PDFs. Each page is analyzed for embedded images — text-only pages are extracted with pdfplumber (fast, no API calls), while pages containing images are rendered and sent to the vision model.
+
+**Image detection sub-modes** (set via `AUTO_VLM_DETECTION` env var):
+
+| Sub-mode | Method | Catches |
+|----------|--------|---------|
+| `embedded` (default) | pdfplumber `page.images` | Embedded raster images (photos, scanned figures) |
+| `render` | PyMuPDF `get_images()` + `get_drawings()` | Raster images + vector charts/diagrams |
+
+**Key advantage:** Minimizes vision model API calls by only sending pages that actually contain visual content. A 50-page PDF with 5 image pages results in 5 VLM calls instead of 50.
 
 ### How It Works
 
 1. Upload a document to a knowledgebase
 2. Call the process endpoint
 3. **Text files** (`.txt`, `.md`, `.csv`) — read directly, inserted via LightRAG (fast path)
-4. **PDF/Office files** — routed to simple or advanced parser based on `PARSER` mode
-5. **Images/HTML** — always require advanced parser (PaddleOCR or Docling)
+4. **PDF/Office files** — routed to the appropriate parser based on `PARSER` mode
+5. **Images** — VLM, auto-vlm, or external-ocr parser; **HTML** — external-ocr only
 6. Parser returns structured content blocks (text, tables, formulas, images)
 7. RAGAnything chunks the content and builds the knowledge graph + vector embeddings
 
@@ -445,7 +529,7 @@ python -m pytest tests/integration/ -v
 python scripts/e2e_test.py
 ```
 
-352+ unit tests covering all KB-scoped endpoints, DB operations, metadata, knowledge graph, vector/storage backends, horizontal scaling, distributed locking, auth, parsers (pdfplumber tables, pypdf fallback, simple + advanced + auto modes), upload security, batch limits, graph optimization, RAG initialization, KB lifecycle, and document processing.
+400+ unit tests covering all KB-scoped endpoints, DB operations, metadata, knowledge graph, vector/storage backends, horizontal scaling, distributed locking, auth, parsers (pdfplumber tables, pypdf fallback, text + vlm + auto-vlm + external-ocr modes), upload security, batch limits, graph optimization, RAG initialization, KB lifecycle, and document processing.
 
 ### Lint
 

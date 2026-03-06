@@ -46,11 +46,18 @@ class Settings(BaseSettings):
     parser_output_dir: str = "./parser_output"
     kb_storage_dir: str = "./knowledgebases"
 
-    # Parser mode: "auto" (default), "simple", or "advanced"
-    # - auto: prefer advanced (PaddleOCR/Docling), fall back to simple
-    # - simple: lightweight text extraction (pypdf, python-docx, etc.)
-    # - advanced: PaddleOCR + Docling (layout, OCR, formulas)
-    parser: str = "auto"
+    # Parser mode: "text" (default), "vlm", "auto-vlm", or "external-ocr"
+    # - text: lightweight text extraction (pypdf, python-docx, etc.)
+    # - vlm: vision-language model extracts content from page images (requires PyMuPDF)
+    # - auto-vlm: per-page hybrid — text pages use pdfplumber, image pages use VLM
+    # - external-ocr: PaddleOCR + Docling (layout, OCR, formulas)
+    # Aliases for backward compat: simple→text, advanced→external-ocr, auto→text
+    parser: str = "text"
+
+    # auto-vlm detection sub-mode: "embedded" (default) or "render"
+    # - embedded: pdfplumber page.images — detects embedded raster images
+    # - render: PyMuPDF get_images() + get_drawings() — also catches vector charts
+    auto_vlm_detection: str = "embedded"
 
     # Upload limits
     max_upload_size_mb: int = 10  # Max single file upload size in MB

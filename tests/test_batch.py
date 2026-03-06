@@ -36,7 +36,7 @@ def test_settings(tmp_dirs):
         upload_dir=tmp_dirs["upload_dir"],
         parser_output_dir=tmp_dirs["parser_output_dir"],
         kb_storage_dir=tmp_dirs["kb_storage_dir"],
-        parser="hybrid",
+        parser="text",
         api_key="",
         llm_api_key="test-key",
         llm_model="test-model",

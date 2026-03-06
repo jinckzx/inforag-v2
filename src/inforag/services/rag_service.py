@@ -62,10 +62,14 @@ class RAGService:
             },
         )
 
-        # Override with HybridParser using configured mode
-        parser_mode = self.settings.parser
-        if parser_mode == "hybrid":
-            parser_mode = "advanced"
+        # Override with HybridParser using configured mode.
+        # vlm and auto-vlm are handled by kb_manager, not HybridParser —
+        # fall back to text parser for the global RAG instance.
+        from inforag.services.kb_manager import _normalize_parser_mode
+
+        parser_mode = _normalize_parser_mode(self.settings.parser)
+        if parser_mode in ("vlm", "auto-vlm"):
+            parser_mode = "text"
         self.rag.doc_parser = HybridParser(mode=parser_mode)
 
         # Skip parser installation check — we handle parser availability

@@ -5,7 +5,9 @@ KBInstance objects are cached in memory for RAGAnything runtime access.
 """
 
 import asyncio
+import base64
 import collections
+import json
 import logging
 import shutil
 import uuid
@@ -40,6 +42,63 @@ SUPPORTED_EXTENSIONS = {
     ".html", ".htm", ".xhtml",
     ".txt", ".md",
 }
+
+# Extensions that VLM parser can handle directly (PDF → page images, or raw images)
+VLM_PDF_EXTENSIONS = {".pdf"}
+VLM_IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".bmp", ".tiff", ".tif"}
+VLM_SUPPORTED_EXTENSIONS = VLM_PDF_EXTENSIONS | VLM_IMAGE_EXTENSIONS
+
+# Extensions where VLM mode falls back to simple parser
+VLM_FALLBACK_EXTENSIONS = {".docx", ".pptx", ".xlsx"}
+
+# VLM content extraction prompt
+VLM_EXTRACTION_PROMPT = """You are a document content extractor. Extract ALL text and tables from this \
+document page image with high fidelity.
+
+Return a JSON object with this exact structure:
+{
+  "text_content": "Full text exactly as it appears, preserving paragraphs and headings...",
+  "tables": [
+    {"markdown": "| Col1 | Col2 |\\n|---|---|\\n| val | val |"}
+  ]
+}
+
+Rules:
+- Extract text verbatim — do not summarize or paraphrase
+- Preserve paragraph structure and headings
+- Convert tables to markdown format
+- If the page contains figures or charts, describe them briefly inline: [Figure: ...]
+- If the page is blank or unreadable, return {"text_content": "", "tables": []}
+- Return ONLY valid JSON, no other text"""
+
+# Max concurrent VLM API calls per extraction job
+_VLM_CONCURRENCY = 3
+
+# Parser mode aliases for backward compatibility
+_PARSER_MODE_ALIASES: dict[str, str] = {
+    "simple": "text",
+    "advanced": "external-ocr",
+    "hybrid": "external-ocr",
+    "auto": "text",
+}
+
+# Canonical parser modes (after alias normalization)
+_CANONICAL_PARSER_MODES = {"text", "vlm", "auto-vlm", "external-ocr"}
+
+# Auto-VLM extension sets
+AUTO_VLM_SUPPORTED_EXTENSIONS = VLM_SUPPORTED_EXTENSIONS  # PDF + images
+AUTO_VLM_FALLBACK_EXTENSIONS = VLM_FALLBACK_EXTENSIONS    # .docx/.pptx/.xlsx
+
+# Drawing count threshold for render-mode chart detection
+_RENDER_DRAWING_THRESHOLD = 5
+
+
+def _normalize_parser_mode(mode: str) -> str:
+    """Normalize a parser mode string, resolving backward-compat aliases.
+
+    Returns the canonical mode name (text, vlm, auto-vlm, external-ocr).
+    """
+    return _PARSER_MODE_ALIASES.get(mode, mode)
 
 
 class KBInstance:
@@ -110,11 +169,451 @@ class KnowledgebaseManager:
 
     def _create_parser(self) -> HybridParser:
         """Create a HybridParser with the configured mode."""
-        mode = self.settings.parser
-        # Backward compat: "hybrid" → "advanced"
-        if mode == "hybrid":
-            mode = "advanced"
+        mode = _normalize_parser_mode(self.settings.parser)
+        # vlm and auto-vlm are handled in kb_manager, not HybridParser;
+        # fall back to text parser for the shared parser instance.
+        if mode in ("vlm", "auto-vlm"):
+            mode = "text"
         return HybridParser(mode=mode)
+
+    def _get_vlm_fallback_parser(self) -> HybridParser:
+        """Get a HybridParser in text mode for VLM/auto-vlm fallback on Office docs."""
+        return HybridParser(mode="text")
+
+    # --- VLM Parser Methods ---
+
+    @staticmethod
+    def _vlm_convert_to_images(file_path: str, output_dir: str) -> list[str]:
+        """Convert a PDF to page images or return image file path directly.
+
+        PDF pages are rendered at 200 DPI via PyMuPDF (fitz).
+        Image files are returned as-is (already images).
+
+        Returns list of image file paths (as strings).
+        """
+        path = Path(file_path)
+        ext = path.suffix.lower()
+
+        if ext in VLM_IMAGE_EXTENSIONS:
+            return [str(path)]
+
+        # PDF → page images via PyMuPDF
+        try:
+            import fitz  # PyMuPDF
+        except ImportError:
+            raise ImportError(
+                "VLM parser requires PyMuPDF for PDF processing. "
+                "Install with: pip install 'inforag[vlm]'"
+            )
+
+        doc = fitz.open(str(path))
+        image_paths: list[str] = []
+        vlm_dir = Path(output_dir) / "vlm_pages"
+        vlm_dir.mkdir(parents=True, exist_ok=True)
+
+        try:
+            for page_idx in range(len(doc)):
+                page = doc[page_idx]
+                # Render at 200 DPI (default is 72, so zoom = 200/72 ≈ 2.78)
+                zoom = 200.0 / 72.0
+                mat = fitz.Matrix(zoom, zoom)
+                pix = page.get_pixmap(matrix=mat)
+                img_path = vlm_dir / f"{path.stem}_page_{page_idx}.png"
+                pix.save(str(img_path))
+                image_paths.append(str(img_path))
+        finally:
+            doc.close()
+
+        logger.info("VLM: converted %s → %d page images", path.name, len(image_paths))
+        return image_paths
+
+    async def _vlm_extract_content(self, image_paths: list[str], kb: KBInstance) -> list[dict]:
+        """Extract text and tables from page images using the vision model.
+
+        Calls the configured vision model for each page image, parses JSON responses,
+        and returns a standard content_list compatible with RAGAnything's insert_content_list.
+        """
+        sem = asyncio.Semaphore(_VLM_CONCURRENCY)
+        content_list: list[dict] = []
+        lock = asyncio.Lock()
+
+        async def _extract_page(idx: int, img_path: str) -> None:
+            async with sem:
+                result = await self._vlm_call_vision(img_path, kb)
+                blocks: list[dict] = []
+
+                text = result.get("text_content", "").strip()
+                if text:
+                    blocks.append({
+                        "type": "text",
+                        "text": text,
+                        "page_idx": idx,
+                    })
+
+                for table in result.get("tables", []):
+                    md = table.get("markdown", "").strip()
+                    if md:
+                        blocks.append({
+                            "type": "table",
+                            "table_body": md,
+                            "table_caption": [],
+                            "table_footnote": [],
+                            "img_path": "",
+                            "page_idx": idx,
+                        })
+
+                async with lock:
+                    content_list.extend(blocks)
+
+        tasks = [_extract_page(i, p) for i, p in enumerate(image_paths)]
+        await asyncio.gather(*tasks)
+
+        # Sort by page index to maintain document order
+        content_list.sort(key=lambda b: b.get("page_idx", 0))
+        return content_list
+
+    async def _vlm_call_vision(self, image_path: str, kb: KBInstance) -> dict:
+        """Call the vision model with a page image and return parsed JSON.
+
+        Constructs OpenAI-format multimodal messages and passes them via the
+        ``messages=`` kwarg override in ``openai_complete_if_cache``.
+        """
+        from lightrag.llm.openai import openai_complete_if_cache
+
+        # Read and base64-encode the image
+        img_bytes = await asyncio.to_thread(Path(image_path).read_bytes)
+        b64 = base64.b64encode(img_bytes).decode("utf-8")
+
+        # Determine MIME type from extension
+        ext = Path(image_path).suffix.lower()
+        mime_map = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+                    ".bmp": "image/bmp", ".tiff": "image/tiff", ".tif": "image/tiff"}
+        mime = mime_map.get(ext, "image/png")
+
+        # Build multimodal messages (OpenAI vision format)
+        messages = [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": VLM_EXTRACTION_PROMPT},
+                    {
+                        "type": "image_url",
+                        "image_url": {
+                            "url": f"data:{mime};base64,{b64}",
+                            "detail": "high",
+                        },
+                    },
+                ],
+            }
+        ]
+
+        api_key = self.settings.vision_api_key or self.settings.llm_api_key
+        base_url = self.settings.vision_api_base or self.settings.llm_api_base
+        model = self.settings.vision_model
+
+        # Use the messages= kwarg override (openai_complete_if_cache line 315)
+        response = await openai_complete_if_cache(
+            model,
+            "",  # prompt is unused when messages= is provided
+            system_prompt=None,
+            history_messages=[],
+            api_key=api_key,
+            base_url=base_url,
+            messages=messages,
+        )
+
+        # Parse JSON from model response
+        return self._vlm_parse_response(response, image_path)
+
+    @staticmethod
+    def _vlm_parse_response(response: str, image_path: str) -> dict:
+        """Parse the VLM JSON response, handling common formatting issues."""
+        text = response.strip()
+
+        # Strip markdown code fences if present
+        if text.startswith("```"):
+            # Remove opening fence (```json or ```)
+            first_nl = text.index("\n") if "\n" in text else len(text)
+            text = text[first_nl + 1:]
+            if text.endswith("```"):
+                text = text[:-3].strip()
+
+        try:
+            parsed = json.loads(text)
+        except json.JSONDecodeError:
+            logger.warning(
+                "VLM response for %s is not valid JSON, treating as raw text",
+                Path(image_path).name,
+            )
+            return {"text_content": response.strip(), "tables": []}
+
+        if not isinstance(parsed, dict):
+            return {"text_content": str(parsed), "tables": []}
+
+        return parsed
+
+    # --- Auto-VLM Parser Methods ---
+
+    async def _auto_vlm_process_pdf(
+        self, file_path: str, kb: KBInstance, doc_id: str,
+    ) -> None:
+        """Process a PDF using auto-vlm: text-only pages via pdfplumber, image pages via VLM.
+
+        1. Detect which pages contain images (using configured detection mode).
+        2. Extract text-only pages with pdfplumber.
+        3. Render image pages to PNG and extract via VLM.
+        4. Merge all content blocks sorted by page index.
+        5. Insert merged content via RAGAnything.
+        """
+        detection = self.settings.auto_vlm_detection
+
+        # Detect pages with images
+        if detection == "render":
+            image_page_indices = await asyncio.to_thread(
+                self._detect_image_pages_render, file_path,
+            )
+        else:
+            image_page_indices = await asyncio.to_thread(
+                self._detect_image_pages_embedded, file_path,
+            )
+
+        # Determine total page count and text-only page indices
+        total_pages = await asyncio.to_thread(self._get_pdf_page_count, file_path)
+        all_indices = set(range(total_pages))
+        text_page_indices = all_indices - image_page_indices
+
+        logger.info(
+            "KB %s: auto-vlm detected %d text pages, %d image pages in %s (detection=%s)",
+            kb.kb_id, len(text_page_indices), len(image_page_indices),
+            Path(file_path).name, detection,
+        )
+
+        content_list: list[dict] = []
+
+        # Extract text-only pages with pdfplumber
+        if text_page_indices:
+            text_content = await asyncio.to_thread(
+                self._auto_vlm_extract_text_pages, file_path, text_page_indices,
+            )
+            content_list.extend(text_content)
+
+        # Render image pages to PNG and extract via VLM
+        if image_page_indices:
+            rendered_paths = await asyncio.to_thread(
+                self._auto_vlm_render_pages, file_path,
+                sorted(image_page_indices), str(kb.parser_output_dir),
+            )
+            # Map rendered images back to original page indices
+            vlm_content = await self._vlm_extract_content(rendered_paths, kb)
+            # Fix page indices: _vlm_extract_content uses 0-based local index,
+            # but we need the original page index.
+            sorted_image_pages = sorted(image_page_indices)
+            for block in vlm_content:
+                local_idx = block.get("page_idx", 0)
+                if local_idx < len(sorted_image_pages):
+                    block["page_idx"] = sorted_image_pages[local_idx]
+
+            content_list.extend(vlm_content)
+
+        if not content_list:
+            raise ValueError(f"auto-vlm extraction returned no content for {file_path}")
+
+        # Sort by page index to maintain document order
+        content_list.sort(key=lambda b: b.get("page_idx", 0))
+
+        logger.info(
+            "KB %s: auto-vlm extracted %d content blocks from %s",
+            kb.kb_id, len(content_list), file_path,
+        )
+        await kb.rag.insert_content_list(
+            content_list=content_list,
+            file_path=file_path,
+            doc_id=doc_id,
+        )
+
+    @staticmethod
+    def _get_pdf_page_count(file_path: str) -> int:
+        """Get the total number of pages in a PDF."""
+        try:
+            import fitz
+        except ImportError:
+            raise ImportError(
+                "auto-vlm parser requires PyMuPDF. "
+                "Install with: pip install 'inforag[auto-vlm]'"
+            )
+        doc = fitz.open(file_path)
+        count = len(doc)
+        doc.close()
+        return count
+
+    @staticmethod
+    def _detect_image_pages_embedded(file_path: str) -> set[int]:
+        """Detect PDF pages containing embedded raster images using pdfplumber.
+
+        Returns a set of zero-based page indices that contain images.
+        """
+        try:
+            import pdfplumber
+        except ImportError:
+            raise ImportError(
+                "auto-vlm parser requires pdfplumber for image detection. "
+                "Install with: pip install 'inforag[auto-vlm]'"
+            )
+
+        image_pages: set[int] = set()
+        with pdfplumber.open(file_path) as pdf:
+            for page_idx, page in enumerate(pdf.pages):
+                if page.images:
+                    image_pages.add(page_idx)
+
+        return image_pages
+
+    @staticmethod
+    def _detect_image_pages_render(file_path: str) -> set[int]:
+        """Detect PDF pages containing images or complex drawings using PyMuPDF.
+
+        Uses get_images() for raster images and get_drawings() for vector
+        graphics (charts, diagrams). A page is flagged if it has any embedded
+        images OR more than _RENDER_DRAWING_THRESHOLD vector drawing operations.
+        """
+        try:
+            import fitz
+        except ImportError:
+            raise ImportError(
+                "auto-vlm parser requires PyMuPDF for render-mode detection. "
+                "Install with: pip install 'inforag[auto-vlm]'"
+            )
+
+        image_pages: set[int] = set()
+        doc = fitz.open(file_path)
+        try:
+            for page_idx in range(len(doc)):
+                page = doc[page_idx]
+                # Check for embedded raster images
+                if page.get_images(full=False):
+                    image_pages.add(page_idx)
+                    continue
+                # Check for complex vector drawings (charts, diagrams)
+                drawings = page.get_drawings()
+                if len(drawings) > _RENDER_DRAWING_THRESHOLD:
+                    image_pages.add(page_idx)
+        finally:
+            doc.close()
+
+        return image_pages
+
+    @staticmethod
+    def _auto_vlm_extract_text_pages(
+        file_path: str, page_indices: set[int],
+    ) -> list[dict]:
+        """Extract text and tables from specific PDF pages using pdfplumber.
+
+        Reuses the same extraction logic as SimpleParser: tables are extracted
+        first, their bounding boxes are excluded from text extraction to avoid
+        duplication, and tables are converted to markdown.
+        """
+        try:
+            import pdfplumber
+        except ImportError:
+            raise ImportError(
+                "auto-vlm parser requires pdfplumber. "
+                "Install with: pip install 'inforag[auto-vlm]'"
+            )
+        from inforag.parser.simple_parser import SimpleParser
+
+        content_list: list[dict] = []
+
+        with pdfplumber.open(file_path) as pdf:
+            for page_idx in sorted(page_indices):
+                if page_idx >= len(pdf.pages):
+                    continue
+                page = pdf.pages[page_idx]
+
+                # --- Tables ---
+                tables = page.extract_tables() or []
+                table_bboxes = []
+                if tables:
+                    for tbl_obj in page.find_tables():
+                        table_bboxes.append(tbl_obj.bbox)
+
+                    for table in tables:
+                        md = SimpleParser._table_to_markdown(table)
+                        if md:
+                            content_list.append({
+                                "type": "table",
+                                "table_body": md,
+                                "table_caption": [],
+                                "table_footnote": [],
+                                "img_path": "",
+                                "page_idx": page_idx,
+                            })
+
+                # --- Text (excluding table regions) ---
+                if table_bboxes:
+                    filtered_page = page
+                    for bbox in table_bboxes:
+                        filtered_page = filtered_page.filter(
+                            lambda obj, b=bbox: not (
+                                obj.get("x0", 0) >= b[0] - 1
+                                and obj.get("top", 0) >= b[1] - 1
+                                and obj.get("x1", 0) <= b[2] + 1
+                                and obj.get("bottom", 0) <= b[3] + 1
+                            )
+                        )
+                    text = filtered_page.extract_text()
+                else:
+                    text = page.extract_text()
+
+                if text and text.strip():
+                    content_list.append({
+                        "type": "text",
+                        "text": text.strip(),
+                        "page_idx": page_idx,
+                    })
+
+        return content_list
+
+    @staticmethod
+    def _auto_vlm_render_pages(
+        file_path: str, page_indices: list[int], output_dir: str,
+    ) -> list[str]:
+        """Render specific PDF pages to PNG images using PyMuPDF.
+
+        Returns list of image file paths in the same order as page_indices.
+        """
+        try:
+            import fitz
+        except ImportError:
+            raise ImportError(
+                "auto-vlm parser requires PyMuPDF. "
+                "Install with: pip install 'inforag[auto-vlm]'"
+            )
+
+        stem = Path(file_path).stem
+        vlm_dir = Path(output_dir) / "vlm_pages"
+        vlm_dir.mkdir(parents=True, exist_ok=True)
+
+        doc = fitz.open(file_path)
+        image_paths: list[str] = []
+        try:
+            zoom = 200.0 / 72.0
+            mat = fitz.Matrix(zoom, zoom)
+            for page_idx in page_indices:
+                if page_idx >= len(doc):
+                    continue
+                page = doc[page_idx]
+                pix = page.get_pixmap(matrix=mat)
+                img_path = vlm_dir / f"{stem}_page_{page_idx}.png"
+                pix.save(str(img_path))
+                image_paths.append(str(img_path))
+        finally:
+            doc.close()
+
+        logger.info(
+            "auto-vlm: rendered %d pages from %s",
+            len(image_paths), Path(file_path).name,
+        )
+        return image_paths
 
     @property
     def kb_storage_dir(self) -> Path:
@@ -481,6 +980,7 @@ class KnowledgebaseManager:
                 logger.info("KB %s: processing document %s", kb.kb_id, doc_id)
 
                 ext = Path(file_path).suffix.lower()
+                parser_mode = _normalize_parser_mode(self.settings.parser)
 
                 # Plain text / markdown / CSV — read directly, skip heavy parser.
                 if ext in (".txt", ".md", ".csv"):
@@ -492,8 +992,110 @@ class KnowledgebaseManager:
                         kb.kb_id, file_path, len(text),
                     )
                     await kb.rag.lightrag.ainsert(text, ids=doc_id)
+
+                elif parser_mode == "vlm" and ext in VLM_SUPPORTED_EXTENSIONS:
+                    # VLM path: convert pages to images, extract text via vision model,
+                    # then feed extracted text/tables through LightRAG's full pipeline.
+                    image_paths = await asyncio.to_thread(
+                        self._vlm_convert_to_images, file_path, str(kb.parser_output_dir),
+                    )
+                    content_list = await self._vlm_extract_content(image_paths, kb)
+
+                    if not content_list:
+                        raise ValueError(f"VLM extraction returned no content for {file_path}")
+
+                    logger.info(
+                        "KB %s: VLM extracted %d content blocks from %s",
+                        kb.kb_id, len(content_list), file_path,
+                    )
+                    await kb.rag.insert_content_list(
+                        content_list=content_list,
+                        file_path=file_path,
+                        doc_id=doc_id,
+                    )
+
+                elif parser_mode == "vlm" and ext in VLM_FALLBACK_EXTENSIONS:
+                    # VLM mode can't handle Office docs directly — fall back to text parser.
+                    logger.info(
+                        "KB %s: VLM mode falling back to text parser for %s",
+                        kb.kb_id, file_path,
+                    )
+                    fallback_parser = self._get_vlm_fallback_parser()
+                    content_list = await asyncio.to_thread(
+                        fallback_parser.parse_document,
+                        file_path,
+                        "text",
+                        str(kb.parser_output_dir),
+                    )
+                    if not content_list:
+                        raise ValueError(f"Fallback parsing returned no content for {file_path}")
+                    await kb.rag.insert_content_list(
+                        content_list=content_list,
+                        file_path=file_path,
+                        doc_id=doc_id,
+                    )
+
+                elif parser_mode == "vlm":
+                    # VLM mode with unsupported extension
+                    raise UnsupportedFileTypeError(
+                        f"VLM parser does not support '{ext}' files. "
+                        f"Supported: PDF, images ({', '.join(sorted(VLM_IMAGE_EXTENSIONS))}), "
+                        f"and Office docs ({', '.join(sorted(VLM_FALLBACK_EXTENSIONS))}) via text parser fallback. "
+                        f"For .doc/.html files, use PARSER=external-ocr with PaddleOCR/Docling."
+                    )
+
+                elif parser_mode == "auto-vlm" and ext in VLM_PDF_EXTENSIONS:
+                    # Auto-VLM: per-page hybrid routing for PDFs.
+                    await self._auto_vlm_process_pdf(file_path, kb, doc_id)
+
+                elif parser_mode == "auto-vlm" and ext in VLM_IMAGE_EXTENSIONS:
+                    # Auto-VLM + image: route directly to VLM (same as vlm mode).
+                    image_paths = [file_path]
+                    content_list = await self._vlm_extract_content(image_paths, kb)
+                    if not content_list:
+                        raise ValueError(f"VLM extraction returned no content for {file_path}")
+                    logger.info(
+                        "KB %s: auto-vlm VLM extracted %d blocks from image %s",
+                        kb.kb_id, len(content_list), file_path,
+                    )
+                    await kb.rag.insert_content_list(
+                        content_list=content_list,
+                        file_path=file_path,
+                        doc_id=doc_id,
+                    )
+
+                elif parser_mode == "auto-vlm" and ext in AUTO_VLM_FALLBACK_EXTENSIONS:
+                    # Auto-VLM + Office doc: fall back to text parser.
+                    logger.info(
+                        "KB %s: auto-vlm falling back to text parser for %s",
+                        kb.kb_id, file_path,
+                    )
+                    fallback_parser = self._get_vlm_fallback_parser()
+                    content_list = await asyncio.to_thread(
+                        fallback_parser.parse_document,
+                        file_path,
+                        "text",
+                        str(kb.parser_output_dir),
+                    )
+                    if not content_list:
+                        raise ValueError(f"Fallback parsing returned no content for {file_path}")
+                    await kb.rag.insert_content_list(
+                        content_list=content_list,
+                        file_path=file_path,
+                        doc_id=doc_id,
+                    )
+
+                elif parser_mode == "auto-vlm":
+                    # Auto-VLM with unsupported extension
+                    raise UnsupportedFileTypeError(
+                        f"auto-vlm parser does not support '{ext}' files. "
+                        f"Supported: PDF, images ({', '.join(sorted(VLM_IMAGE_EXTENSIONS))}), "
+                        f"and Office docs ({', '.join(sorted(AUTO_VLM_FALLBACK_EXTENSIONS))}) via text parser fallback. "
+                        f"For .doc/.html files, use PARSER=external-ocr with PaddleOCR/Docling."
+                    )
+
                 else:
-                    # Step 1: Parse with our HybridParser (runs in a thread
+                    # text / external-ocr: Parse with HybridParser (runs in a thread
                     # because PaddleOCR / Docling parsing is CPU-heavy).
                     if self._shared_parser is None:
                         self._shared_parser = self._create_parser()
@@ -512,7 +1114,7 @@ class KnowledgebaseManager:
                         kb.kb_id, len(content_list), file_path,
                     )
 
-                    # Step 2: Insert pre-parsed content into RAGAnything.
+                    # Insert pre-parsed content into RAGAnything.
                     await kb.rag.insert_content_list(
                         content_list=content_list,
                         file_path=file_path,
@@ -1477,7 +2079,11 @@ class KnowledgebaseManager:
         await self._ensure_rag_initialized(kb)
         kg = kb.rag.lightrag.chunk_entity_relation_graph
         if hasattr(kg, "get_popular_labels"):
-            return await kg.get_popular_labels(limit=limit)
+            result = await kg.get_popular_labels(limit=limit)
+            # Normalize: some backends return list[str] instead of list[dict]
+            if result and isinstance(result[0], str):
+                return [{"label": lbl, "count": 0} for lbl in result]
+            return result
         # Fallback: compute from cached stats
         stats = await self.get_graph_stats(kb)
         entity_types = stats.get("entity_types", {})

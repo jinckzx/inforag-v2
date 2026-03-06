@@ -60,11 +60,136 @@ async def get_config(rag: RAGService = Depends(get_rag_service)):
 )
 async def get_parsers(rag: RAGService = Depends(get_rag_service)):
     """Return parser installation status and routing rules."""
+    from inforag.services.kb_manager import _normalize_parser_mode
+
+    parser_mode = _normalize_parser_mode(rag.settings.parser)
+
+    # VLM mode: parser info comes from kb_manager, not HybridParser
+    if parser_mode == "vlm":
+        return _get_vlm_parser_info()
+    if parser_mode == "auto-vlm":
+        return _get_auto_vlm_parser_info(rag.settings.auto_vlm_detection)
+
     if rag.rag and hasattr(rag.rag, "doc_parser"):
         parser = rag.rag.doc_parser
         if hasattr(parser, "get_routing_info"):
             return parser.get_routing_info()
     return {"parser": "unknown", "routing": {}}
+
+
+def _get_vlm_parser_info() -> dict:
+    """Return parser info for VLM mode."""
+    try:
+        import fitz  # noqa: F401
+        pymupdf_installed = True
+    except ImportError:
+        pymupdf_installed = False
+
+    # Check if text parser is available for Office doc fallback
+    text_parser_installed = False
+    try:
+        from inforag.parser.hybrid_parser import HybridParser
+        p = HybridParser(mode="text")
+        text_parser_installed = p.check_installation()
+    except Exception:
+        pass
+
+    return {
+        "parser": "vlm",
+        "pymupdf_installed": pymupdf_installed,
+        "text_parser_installed": text_parser_installed,
+        "routing": {
+            "vlm_extraction": {
+                "formats": [".bmp", ".jpeg", ".jpg", ".pdf", ".png", ".tif", ".tiff"],
+                "installed": pymupdf_installed,
+                "install_command": 'pip install -e ".[vlm]"',
+                "capabilities": [
+                    "vision_text_extraction", "table_recognition",
+                    "figure_description", "handwriting_ocr",
+                ],
+            },
+            "text_fallback": {
+                "formats": [".docx", ".pptx", ".xlsx"],
+                "installed": text_parser_installed,
+                "install_command": 'pip install -e ".[simple]"',
+                "capabilities": ["text_extraction"],
+            },
+            "text_direct": {
+                "formats": [".csv", ".md", ".txt"],
+                "installed": True,
+                "install_command": None,
+                "capabilities": ["direct_text_insert"],
+            },
+        },
+    }
+
+
+def _get_auto_vlm_parser_info(detection_mode: str = "embedded") -> dict:
+    """Return parser info for auto-vlm mode."""
+    try:
+        import fitz  # noqa: F401
+        pymupdf_installed = True
+    except ImportError:
+        pymupdf_installed = False
+
+    pdfplumber_installed = False
+    try:
+        import pdfplumber  # noqa: F401
+        pdfplumber_installed = True
+    except ImportError:
+        pass
+
+    text_parser_installed = False
+    try:
+        from inforag.parser.hybrid_parser import HybridParser
+        p = HybridParser(mode="text")
+        text_parser_installed = p.check_installation()
+    except Exception:
+        pass
+
+    return {
+        "parser": "auto-vlm",
+        "detection_mode": detection_mode,
+        "pymupdf_installed": pymupdf_installed,
+        "pdfplumber_installed": pdfplumber_installed,
+        "text_parser_installed": text_parser_installed,
+        "routing": {
+            "auto_vlm_pdf": {
+                "formats": [".pdf"],
+                "installed": pymupdf_installed and pdfplumber_installed,
+                "install_command": 'pip install -e ".[auto-vlm]"',
+                "capabilities": [
+                    "per_page_detection", "text_extraction", "table_extraction",
+                    "vision_text_extraction", "figure_description",
+                ],
+                "description": (
+                    "Text-only pages extracted via pdfplumber; "
+                    "image pages rendered and extracted via VLM"
+                ),
+            },
+            "vlm_extraction": {
+                "formats": [".bmp", ".jpeg", ".jpg", ".png", ".tif", ".tiff"],
+                "installed": True,
+                "install_command": None,
+                "capabilities": [
+                    "vision_text_extraction", "table_recognition",
+                    "figure_description",
+                ],
+            },
+            "text_fallback": {
+                "formats": [".docx", ".pptx", ".xlsx"],
+                "installed": text_parser_installed,
+                "install_command": 'pip install -e ".[simple]"',
+                "capabilities": ["text_extraction"],
+            },
+            "text_direct": {
+                "formats": [".csv", ".md", ".txt"],
+                "installed": True,
+                "install_command": None,
+                "capabilities": ["direct_text_insert"],
+            },
+        },
+    }
 
 
 @router.get(
