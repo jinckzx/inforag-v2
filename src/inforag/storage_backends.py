@@ -107,6 +107,12 @@ GRAPH_BACKENDS: dict[str, StorageBackendInfo] = {
         required_env_vars=["MONGO_URI", "MONGO_DATABASE"],
         description="MongoDB-backed graph storage.",
     ),
+    "NullGraphStorage": StorageBackendInfo(
+        name="Null (Graph Disabled)",
+        class_name="NullGraphStorage",
+        is_local=True,
+        description="No-op graph storage used internally when graph extraction is disabled per-KB.",
+    ),
 }
 
 # ---------------------------------------------------------------------------

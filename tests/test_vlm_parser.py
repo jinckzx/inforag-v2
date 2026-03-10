@@ -306,6 +306,8 @@ class TestVLMCallVision:
         img.write_bytes(b"\xff\xd8 fake jpeg")
 
         kb = MagicMock()
+        kb.llm_api_key = None  # No per-KB override → falls back to settings
+        kb.llm_api_base = None
         captured = {}
 
         async def mock_complete(model, prompt, **kwargs):

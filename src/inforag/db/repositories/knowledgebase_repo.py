@@ -16,6 +16,15 @@ class KnowledgebaseRepository(BaseRepository):
         id: str,
         name: str,
         description: str = "",
+        graph_enabled: bool = True,
+        llm_model: str | None = None,
+        llm_api_base: str | None = None,
+        llm_api_key: str | None = None,
+        embedding_model: str | None = None,
+        embedding_api_base: str | None = None,
+        embedding_api_key: str | None = None,
+        embedding_dimensions: int | None = None,
+        embedding_max_tokens: int | None = None,
     ) -> KnowledgebaseRow:
         now = datetime.now(timezone.utc)
         row = KnowledgebaseRow(
@@ -23,6 +32,15 @@ class KnowledgebaseRepository(BaseRepository):
             name=name,
             description=description,
             status="active",
+            graph_enabled=graph_enabled,
+            llm_model=llm_model,
+            llm_api_base=llm_api_base,
+            llm_api_key=llm_api_key,
+            embedding_model=embedding_model,
+            embedding_api_base=embedding_api_base,
+            embedding_api_key=embedding_api_key,
+            embedding_dimensions=embedding_dimensions,
+            embedding_max_tokens=embedding_max_tokens,
             created_at=now,
             updated_at=now,
         )

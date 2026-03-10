@@ -40,6 +40,20 @@ class KnowledgebaseRow(Base):
     name: Mapped[str] = mapped_column(String(255), nullable=False)
     description: Mapped[str] = mapped_column(String(2000), default="", server_default="")
     status: Mapped[str] = mapped_column(String(20), default="active", server_default="active")
+    graph_enabled: Mapped[bool] = mapped_column(
+        Boolean, default=True, server_default=sa.text("1")
+    )
+
+    # Per-KB model overrides (NULL = use global env defaults)
+    llm_model: Mapped[str | None] = mapped_column(String(255), nullable=True, default=None)
+    llm_api_base: Mapped[str | None] = mapped_column(String(500), nullable=True, default=None)
+    llm_api_key: Mapped[str | None] = mapped_column(String(500), nullable=True, default=None)
+    embedding_model: Mapped[str | None] = mapped_column(String(255), nullable=True, default=None)
+    embedding_api_base: Mapped[str | None] = mapped_column(String(500), nullable=True, default=None)
+    embedding_api_key: Mapped[str | None] = mapped_column(String(500), nullable=True, default=None)
+    embedding_dimensions: Mapped[int | None] = mapped_column(Integer, nullable=True, default=None)
+    embedding_max_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True, default=None)
+
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=_utcnow
     )

@@ -107,13 +107,34 @@ class KBInstance:
 
     def __init__(self, kb_id: str, name: str, description: str, base_dir: Path,
                  created_at: datetime, updated_at: datetime,
-                 max_concurrent_processing: int = 5):
+                 graph_enabled: bool = True,
+                 max_concurrent_processing: int = 5,
+                 llm_model: Optional[str] = None,
+                 llm_api_base: Optional[str] = None,
+                 llm_api_key: Optional[str] = None,
+                 embedding_model: Optional[str] = None,
+                 embedding_api_base: Optional[str] = None,
+                 embedding_api_key: Optional[str] = None,
+                 embedding_dimensions: Optional[int] = None,
+                 embedding_max_tokens: Optional[int] = None):
         self.kb_id = kb_id
         self.name = name
         self.description = description
         self.base_dir = base_dir
         self.created_at = created_at
         self.updated_at = updated_at
+        self.graph_enabled = graph_enabled
+
+        # Per-KB model overrides (None = use global env defaults)
+        self.llm_model = llm_model
+        self.llm_api_base = llm_api_base
+        self.llm_api_key = llm_api_key
+        self.embedding_model = embedding_model
+        self.embedding_api_base = embedding_api_base
+        self.embedding_api_key = embedding_api_key
+        self.embedding_dimensions = embedding_dimensions
+        self.embedding_max_tokens = embedding_max_tokens
+
         self.rag: Optional[RAGAnything] = None
         self._initialized = False
         self._processing_tasks: dict[str, asyncio.Task] = {}
@@ -128,6 +149,13 @@ class KBInstance:
             "id": self.kb_id,
             "name": self.name,
             "description": self.description,
+            "graph_enabled": self.graph_enabled,
+            "llm_model": self.llm_model,
+            "llm_api_base": self.llm_api_base,
+            "embedding_model": self.embedding_model,
+            "embedding_api_base": self.embedding_api_base,
+            "embedding_dimensions": self.embedding_dimensions,
+            "embedding_max_tokens": self.embedding_max_tokens,
             "created_at": self.created_at.isoformat() if self.created_at else None,
             "updated_at": self.updated_at.isoformat() if self.updated_at else None,
         }
@@ -219,7 +247,16 @@ class KnowledgebaseManager:
                         base_dir=base_dir,
                         created_at=row.created_at,
                         updated_at=row.updated_at,
+                        graph_enabled=row.graph_enabled,
                         max_concurrent_processing=self.settings.max_concurrent_processing,
+                        llm_model=row.llm_model,
+                        llm_api_base=row.llm_api_base,
+                        llm_api_key=row.llm_api_key,
+                        embedding_model=row.embedding_model,
+                        embedding_api_base=row.embedding_api_base,
+                        embedding_api_key=row.embedding_api_key,
+                        embedding_dimensions=row.embedding_dimensions,
+                        embedding_max_tokens=row.embedding_max_tokens,
                     )
                     logger.info("Loaded knowledgebase: %s (%s)", row.name, row.id)
 
@@ -314,8 +351,13 @@ class KnowledgebaseManager:
             kb.parser_output_dir.mkdir(parents=True, exist_ok=True)
 
             llm_func = self._create_llm_func()
-            vision_func = self._create_vision_func()
-            embed_func = self._create_embedding_func()
+            vision_func = self._create_vision_func(kb)
+            embed_func = self._create_embedding_func(kb)
+
+            # Resolve per-KB model overrides (fall back to global settings)
+            effective_llm_model = kb.llm_model or self.settings.llm_model
+            effective_llm_api_key = kb.llm_api_key or self.settings.llm_api_key
+            effective_llm_api_base = kb.llm_api_base or self.settings.llm_api_base
 
             config = RAGAnythingConfig(
                 working_dir=str(kb.working_dir),
@@ -333,10 +375,10 @@ class KnowledgebaseManager:
                     "graph_storage": self.settings.graph_storage,
                     "kv_storage": self.settings.kv_storage,
                     "doc_status_storage": self.settings.doc_status_storage,
-                    "llm_model_name": self.settings.llm_model,
+                    "llm_model_name": effective_llm_model,
                     "llm_model_kwargs": {
-                        "api_key": self.settings.llm_api_key,
-                        "base_url": self.settings.llm_api_base,
+                        "api_key": effective_llm_api_key,
+                        "base_url": effective_llm_api_base,
                     },
                 },
             )
@@ -356,13 +398,77 @@ class KnowledgebaseManager:
                 raise RuntimeError(
                     f"Failed to initialize RAG for KB {kb.kb_id}: {result.get('error', 'unknown')}"
                 )
+
+            # Disable graph extraction if KB has graph_enabled=False
+            if not kb.graph_enabled:
+                self._disable_graph_extraction(kb)
+
             kb._initialized = True
             self._loaded_order[kb.kb_id] = True
-            logger.info("Initialized RAG for KB: %s", kb.kb_id)
+            logger.info("Initialized RAG for KB: %s (graph_enabled=%s)", kb.kb_id, kb.graph_enabled)
+
+    # --- Graph extraction control ---
+
+    def _disable_graph_extraction(self, kb: KBInstance) -> None:
+        """Disable graph extraction for a KB with graph_enabled=False.
+
+        Two layers:
+        1. NullGraphStorage — replaces the graph storage instance so any writes
+           are no-ops and reads return empty.  Uses LightRAG's public
+           BaseGraphStorage interface (stable across versions).
+        2. Instance patch on ``_process_extract_entities`` — skips entity
+           extraction LLM calls entirely.  Guarded by hasattr; if LightRAG
+           internals change, we fall back to layer 1 alone (graph writes
+           go nowhere but LLM calls still run).
+        """
+        from inforag.storage.null_graph import NullGraphStorage
+
+        lightrag = kb.rag.lightrag
+        original_graph = lightrag.chunk_entity_relation_graph
+
+        # Layer 1: Swap graph storage with NullGraphStorage
+        null_graph = NullGraphStorage(
+            namespace=original_graph.namespace,
+            workspace=original_graph.workspace,
+            global_config=original_graph.global_config,
+            embedding_func=original_graph.embedding_func,
+        )
+        lightrag.chunk_entity_relation_graph = null_graph
+
+        # Layer 2: Patch entity extraction to skip LLM calls
+        if hasattr(lightrag, "_process_extract_entities"):
+            async def _noop_extract(chunk, pipeline_status=None, pipeline_status_lock=None):
+                return []
+
+            lightrag._process_extract_entities = _noop_extract
+            logger.info(
+                "KB %s: graph extraction disabled (NullGraphStorage + extraction bypass)",
+                kb.kb_id,
+            )
+        else:
+            logger.warning(
+                "KB %s: graph extraction partially disabled — NullGraphStorage active "
+                "but _process_extract_entities not found on LightRAG. "
+                "Graph writes will be no-ops but entity extraction LLM calls may still run.",
+                kb.kb_id,
+            )
 
     # --- KB CRUD ---
 
-    async def create_kb(self, name: str, description: str = "") -> KBInstance:
+    async def create_kb(
+        self,
+        name: str,
+        description: str = "",
+        graph_enabled: bool = True,
+        llm_model: Optional[str] = None,
+        llm_api_base: Optional[str] = None,
+        llm_api_key: Optional[str] = None,
+        embedding_model: Optional[str] = None,
+        embedding_api_base: Optional[str] = None,
+        embedding_api_key: Optional[str] = None,
+        embedding_dimensions: Optional[int] = None,
+        embedding_max_tokens: Optional[int] = None,
+    ) -> KBInstance:
         """Create a new knowledgebase."""
         # Check duplicate name — in-memory for speed, DB enforces at repo level too
         for kb in self._kbs.values():
@@ -379,13 +485,25 @@ class KnowledgebaseManager:
         if self._db is not None:
             async with self._get_session() as session:
                 repo = KnowledgebaseRepository(session)
-                await repo.create(id=kb_id, name=name, description=description)
+                await repo.create(
+                    id=kb_id, name=name, description=description,
+                    graph_enabled=graph_enabled,
+                    llm_model=llm_model, llm_api_base=llm_api_base, llm_api_key=llm_api_key,
+                    embedding_model=embedding_model, embedding_api_base=embedding_api_base,
+                    embedding_api_key=embedding_api_key, embedding_dimensions=embedding_dimensions,
+                    embedding_max_tokens=embedding_max_tokens,
+                )
                 await session.commit()
 
         kb = KBInstance(
             kb_id=kb_id, name=name, description=description,
             base_dir=base_dir, created_at=now, updated_at=now,
+            graph_enabled=graph_enabled,
             max_concurrent_processing=self.settings.max_concurrent_processing,
+            llm_model=llm_model, llm_api_base=llm_api_base, llm_api_key=llm_api_key,
+            embedding_model=embedding_model, embedding_api_base=embedding_api_base,
+            embedding_api_key=embedding_api_key, embedding_dimensions=embedding_dimensions,
+            embedding_max_tokens=embedding_max_tokens,
         )
         self._kbs[kb_id] = kb
 
@@ -403,21 +521,29 @@ class KnowledgebaseManager:
         """List all knowledgebases."""
         return list(self._kbs.values())
 
-    async def update_kb(self, kb_id: str, name: Optional[str] = None, description: Optional[str] = None) -> KBInstance:
-        """Update KB metadata."""
+    async def update_kb(self, kb_id: str, **kwargs) -> KBInstance:
+        """Update KB metadata and model configuration.
+
+        Accepts: name, description, llm_model, llm_api_base, llm_api_key,
+        embedding_model, embedding_api_base, embedding_api_key,
+        embedding_dimensions, embedding_max_tokens.
+        """
         kb = self.get_kb(kb_id)
 
+        name = kwargs.get("name")
         if name is not None:
             for other in self._kbs.values():
                 if other.kb_id != kb_id and other.name.lower() == name.lower():
                     raise KnowledgebaseAlreadyExistsError(name)
 
-        # Persist to DB
-        fields: dict[str, Any] = {}
-        if name is not None:
-            fields["name"] = name
-        if description is not None:
-            fields["description"] = description
+        # Build DB update fields
+        _ALLOWED_FIELDS = {
+            "name", "description",
+            "llm_model", "llm_api_base", "llm_api_key",
+            "embedding_model", "embedding_api_base", "embedding_api_key",
+            "embedding_dimensions", "embedding_max_tokens",
+        }
+        fields: dict[str, Any] = {k: v for k, v in kwargs.items() if k in _ALLOWED_FIELDS and v is not None}
 
         if self._db is not None and fields:
             async with self._get_session() as session:
@@ -426,10 +552,27 @@ class KnowledgebaseManager:
                 await session.commit()
 
         # Update in-memory cache
-        if name is not None:
-            kb.name = name
-        if description is not None:
-            kb.description = description
+        for key, value in fields.items():
+            if hasattr(kb, key):
+                setattr(kb, key, value)
+
+        # Check if model config changed — if so, force re-initialization
+        _MODEL_FIELDS = {
+            "llm_model", "llm_api_base", "llm_api_key",
+            "embedding_model", "embedding_api_base", "embedding_api_key",
+            "embedding_dimensions", "embedding_max_tokens",
+        }
+        if fields.keys() & _MODEL_FIELDS and kb._initialized:
+            logger.info("KB %s: model config changed, marking for re-initialization", kb_id)
+            if kb.rag is not None:
+                try:
+                    await kb.rag.finalize_storages()
+                except Exception:
+                    pass
+            kb.rag = None
+            kb._initialized = False
+            self._loaded_order.pop(kb_id, None)
+
         kb.updated_at = datetime.now(timezone.utc)
         return kb
 
@@ -475,11 +618,15 @@ class KnowledgebaseManager:
         # We configure those via lightrag_kwargs in _ensure_rag_initialized().
         return openai_complete
 
-    def _create_vision_func(self):
+    def _create_vision_func(self, kb: Optional[KBInstance] = None):
         from lightrag.llm.openai import openai_complete_if_cache
 
-        api_key = self.settings.vision_api_key or self.settings.llm_api_key
-        base_url = self.settings.vision_api_base or self.settings.llm_api_base
+        # Vision uses KB's LLM overrides as fallback (vision is typically same provider as LLM)
+        kb_llm_key = kb.llm_api_key if kb else None
+        kb_llm_base = kb.llm_api_base if kb else None
+
+        api_key = kb_llm_key or self.settings.vision_api_key or self.settings.llm_api_key
+        base_url = kb_llm_base or self.settings.vision_api_base or self.settings.llm_api_base
         model = self.settings.vision_model
 
         async def vision_func(prompt, system_prompt=None, history_messages=None, **kwargs):
@@ -494,19 +641,26 @@ class KnowledgebaseManager:
             )
         return vision_func
 
-    def _create_embedding_func(self):
+    def _create_embedding_func(self, kb: Optional[KBInstance] = None):
         from functools import partial
 
         from lightrag.llm.openai import openai_embed
         from lightrag.utils import EmbeddingFunc
 
-        api_key = self.settings.embedding_api_key or self.settings.llm_api_key
-        base_url = self.settings.embedding_api_base or self.settings.llm_api_base
-        model = self.settings.embedding_model
+        # Resolve per-KB embedding overrides (fall back to global settings)
+        kb_embed_key = kb.embedding_api_key if kb else None
+        kb_embed_base = kb.embedding_api_base if kb else None
+        kb_embed_model = kb.embedding_model if kb else None
+        kb_embed_dim = kb.embedding_dimensions if kb else None
+        kb_embed_tokens = kb.embedding_max_tokens if kb else None
+
+        api_key = kb_embed_key or self.settings.embedding_api_key or self.settings.llm_api_key
+        base_url = kb_embed_base or self.settings.embedding_api_base or self.settings.llm_api_base
+        model = kb_embed_model or self.settings.embedding_model
 
         return EmbeddingFunc(
-            embedding_dim=self.settings.embedding_dimensions,
-            max_token_size=self.settings.embedding_max_tokens,
+            embedding_dim=kb_embed_dim or self.settings.embedding_dimensions,
+            max_token_size=kb_embed_tokens or self.settings.embedding_max_tokens,
             func=partial(
                 openai_embed.func,
                 api_key=api_key,

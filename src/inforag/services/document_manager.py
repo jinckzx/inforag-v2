@@ -650,8 +650,8 @@ class DocumentManager:
             }
         ]
 
-        api_key = self._mgr.settings.vision_api_key or self._mgr.settings.llm_api_key
-        base_url = self._mgr.settings.vision_api_base or self._mgr.settings.llm_api_base
+        api_key = kb.llm_api_key or self._mgr.settings.vision_api_key or self._mgr.settings.llm_api_key
+        base_url = kb.llm_api_base or self._mgr.settings.vision_api_base or self._mgr.settings.llm_api_base
         model = self._mgr.settings.vision_model
 
         # Use the messages= kwarg override (openai_complete_if_cache line 315)

@@ -1241,3 +1241,197 @@ class TestKBVLMQuery:
             json={"query": "Test"},
         )
         assert resp.status_code == 404
+
+
+# ---------------------------------------------------------------------------
+# Per-KB Model Configuration Tests
+# ---------------------------------------------------------------------------
+
+
+class TestKBModelConfig:
+    """Test per-KB LLM and embedding model configuration."""
+
+    def test_create_kb_no_model_overrides_returns_nulls(self, kb_client):
+        """Default KB has null model overrides (uses global defaults)."""
+        resp = kb_client.post(
+            "/api/v1/knowledgebases",
+            json={"name": "default-models"},
+        )
+        assert resp.status_code == 201
+        data = resp.json()
+        assert data["llm_model"] is None
+        assert data["llm_api_base"] is None
+        assert data["embedding_model"] is None
+        assert data["embedding_api_base"] is None
+        assert data["embedding_dimensions"] is None
+        assert data["embedding_max_tokens"] is None
+
+    def test_create_kb_with_llm_override(self, kb_client):
+        """Create KB with custom LLM model."""
+        resp = kb_client.post(
+            "/api/v1/knowledgebases",
+            json={
+                "name": "custom-llm",
+                "llm_model": "gpt-4o",
+                "llm_api_base": "https://custom.openai.com/v1",
+            },
+        )
+        assert resp.status_code == 201
+        data = resp.json()
+        assert data["llm_model"] == "gpt-4o"
+        assert data["llm_api_base"] == "https://custom.openai.com/v1"
+
+    def test_create_kb_with_embedding_override(self, kb_client):
+        """Create KB with custom embedding model."""
+        resp = kb_client.post(
+            "/api/v1/knowledgebases",
+            json={
+                "name": "custom-embedding",
+                "embedding_model": "text-embedding-3-large",
+                "embedding_dimensions": 3072,
+                "embedding_max_tokens": 8191,
+            },
+        )
+        assert resp.status_code == 201
+        data = resp.json()
+        assert data["embedding_model"] == "text-embedding-3-large"
+        assert data["embedding_dimensions"] == 3072
+        assert data["embedding_max_tokens"] == 8191
+
+    def test_create_kb_with_all_model_overrides(self, kb_client):
+        """Create KB with both LLM and embedding overrides."""
+        resp = kb_client.post(
+            "/api/v1/knowledgebases",
+            json={
+                "name": "full-custom",
+                "llm_model": "claude-sonnet-4-20250514",
+                "llm_api_base": "https://api.anthropic.com/v1",
+                "embedding_model": "text-embedding-3-large",
+                "embedding_api_base": "https://custom-embed.com/v1",
+                "embedding_dimensions": 3072,
+            },
+        )
+        assert resp.status_code == 201
+        data = resp.json()
+        assert data["llm_model"] == "claude-sonnet-4-20250514"
+        assert data["llm_api_base"] == "https://api.anthropic.com/v1"
+        assert data["embedding_model"] == "text-embedding-3-large"
+        assert data["embedding_api_base"] == "https://custom-embed.com/v1"
+        assert data["embedding_dimensions"] == 3072
+
+    def test_api_keys_not_in_response(self, kb_client):
+        """API keys should not appear in responses."""
+        resp = kb_client.post(
+            "/api/v1/knowledgebases",
+            json={
+                "name": "secret-keys",
+                "llm_api_key": "sk-secret-llm-key",
+                "embedding_api_key": "sk-secret-embed-key",
+            },
+        )
+        assert resp.status_code == 201
+        data = resp.json()
+        # API keys are not returned in the response
+        assert "llm_api_key" not in data
+        assert "embedding_api_key" not in data
+
+    def test_get_kb_shows_model_config(self, kb_client):
+        """GET detail endpoint returns model config."""
+        create_resp = kb_client.post(
+            "/api/v1/knowledgebases",
+            json={
+                "name": "model-detail",
+                "llm_model": "gpt-4o",
+                "embedding_model": "text-embedding-3-large",
+            },
+        )
+        kb_id = create_resp.json()["id"]
+        resp = kb_client.get(f"/api/v1/knowledgebases/{kb_id}")
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["llm_model"] == "gpt-4o"
+        assert data["embedding_model"] == "text-embedding-3-large"
+
+    def test_list_kbs_shows_model_config(self, kb_client):
+        """List endpoint includes model config."""
+        kb_client.post(
+            "/api/v1/knowledgebases",
+            json={"name": "model-list-test", "llm_model": "gpt-4o"},
+        )
+        resp = kb_client.get("/api/v1/knowledgebases")
+        assert resp.status_code == 200
+        kbs = resp.json()["knowledgebases"]
+        matching = [kb for kb in kbs if kb["name"] == "model-list-test"]
+        assert len(matching) == 1
+        assert matching[0]["llm_model"] == "gpt-4o"
+
+    def test_update_kb_model_config(self, kb_client):
+        """PATCH endpoint can update model config."""
+        create_resp = kb_client.post(
+            "/api/v1/knowledgebases",
+            json={"name": "update-model"},
+        )
+        kb_id = create_resp.json()["id"]
+        assert create_resp.json()["llm_model"] is None
+
+        resp = kb_client.patch(
+            f"/api/v1/knowledgebases/{kb_id}",
+            json={"llm_model": "gpt-4o", "embedding_model": "text-embedding-3-large"},
+        )
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["llm_model"] == "gpt-4o"
+        assert data["embedding_model"] == "text-embedding-3-large"
+
+    def test_invalid_embedding_dimensions_returns_422(self, kb_client):
+        """embedding_dimensions must be >= 1."""
+        resp = kb_client.post(
+            "/api/v1/knowledgebases",
+            json={"name": "bad-dims", "embedding_dimensions": 0},
+        )
+        assert resp.status_code == 422
+
+
+class TestKBModelConfigDB:
+    """Test per-KB model config persistence with real DB."""
+
+    def test_model_config_persisted_in_db(self, db_kb_client):
+        """Model config should survive create → get round-trip with DB."""
+        create_resp = db_kb_client.post(
+            "/api/v1/knowledgebases",
+            json={
+                "name": "db-model-test",
+                "llm_model": "gpt-4o",
+                "llm_api_base": "https://custom.api.com/v1",
+                "embedding_model": "text-embedding-3-large",
+                "embedding_dimensions": 3072,
+                "embedding_max_tokens": 8191,
+            },
+        )
+        assert create_resp.status_code == 201
+        kb_id = create_resp.json()["id"]
+
+        resp = db_kb_client.get(f"/api/v1/knowledgebases/{kb_id}")
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["llm_model"] == "gpt-4o"
+        assert data["llm_api_base"] == "https://custom.api.com/v1"
+        assert data["embedding_model"] == "text-embedding-3-large"
+        assert data["embedding_dimensions"] == 3072
+        assert data["embedding_max_tokens"] == 8191
+
+    def test_model_config_update_persisted(self, db_kb_client):
+        """Model config updates should persist in DB."""
+        create_resp = db_kb_client.post(
+            "/api/v1/knowledgebases",
+            json={"name": "db-model-update"},
+        )
+        kb_id = create_resp.json()["id"]
+
+        db_kb_client.patch(
+            f"/api/v1/knowledgebases/{kb_id}",
+            json={"llm_model": "claude-sonnet-4-20250514"},
+        )
+
+        resp = db_kb_client.get(f"/api/v1/knowledgebases/{kb_id}")
+        assert resp.json()["llm_model"] == "claude-sonnet-4-20250514"

@@ -26,7 +26,7 @@ class TestStorageBackendRegistries:
         assert len(VECTOR_BACKENDS) == 6
 
     def test_graph_backends_count(self):
-        assert len(GRAPH_BACKENDS) == 4
+        assert len(GRAPH_BACKENDS) == 5
 
     def test_kv_backends_count(self):
         assert len(KV_BACKENDS) == 4
@@ -45,7 +45,7 @@ class TestStorageBackendRegistries:
         assert set(VECTOR_BACKENDS.keys()) == expected
 
     def test_graph_backend_keys(self):
-        expected = {"NetworkXStorage", "Neo4JStorage", "PGGraphStorage", "MongoGraphStorage"}
+        expected = {"NetworkXStorage", "Neo4JStorage", "PGGraphStorage", "MongoGraphStorage", "NullGraphStorage"}
         assert set(GRAPH_BACKENDS.keys()) == expected
 
     def test_kv_backend_keys(self):
@@ -202,7 +202,7 @@ class TestGetAllStorageInfo:
             doc_status_storage="JsonDocStatusStorage",
         )
         assert len(result["vector"]["backends"]) == 6
-        assert len(result["graph"]["backends"]) == 4
+        assert len(result["graph"]["backends"]) == 5
         assert len(result["kv"]["backends"]) == 4
         assert len(result["doc_status"]["backends"]) == 4
 

@@ -20,6 +20,9 @@ class GraphManager:
 
     async def get_graph_stats(self, kb: KBInstance) -> dict[str, Any]:
         """Get knowledge graph statistics for a KB (cached for 60s)."""
+        if not kb.graph_enabled:
+            return {"node_count": 0, "edge_count": 0, "entity_types": {}}
+
         if kb._graph_stats_cache is not None:
             age = time.monotonic() - kb._graph_stats_cache_time
             if age < 60:
@@ -48,6 +51,9 @@ class GraphManager:
 
     async def get_graph_data(self, kb: KBInstance, max_nodes: int = 1000) -> dict[str, Any]:
         """Get graph nodes and edges for a KB."""
+        if not kb.graph_enabled:
+            return {"nodes": [], "edges": [], "stats": {"node_count": 0, "edge_count": 0}}
+
         await self._mgr._ensure_rag_initialized(kb)
         kg = kb.rag.lightrag.chunk_entity_relation_graph
 
@@ -89,6 +95,9 @@ class GraphManager:
 
         Uses get_node_edges() for O(degree) lookup instead of scanning all edges.
         """
+        if not kb.graph_enabled:
+            return None
+
         await self._mgr._ensure_rag_initialized(kb)
         kg = kb.rag.lightrag.chunk_entity_relation_graph
         node_data = await kg.get_node(entity_name)
@@ -129,12 +138,18 @@ class GraphManager:
 
     async def entity_exists(self, kb: KBInstance, entity_name: str) -> bool:
         """Check if an entity exists in a KB's graph."""
+        if not kb.graph_enabled:
+            return False
+
         await self._mgr._ensure_rag_initialized(kb)
         kg = kb.rag.lightrag.chunk_entity_relation_graph
         return await kg.has_node(entity_name)
 
     async def get_graph_labels(self, kb: KBInstance) -> list[str]:
         """Get all entity labels/types using native storage method."""
+        if not kb.graph_enabled:
+            return []
+
         await self._mgr._ensure_rag_initialized(kb)
         kg = kb.rag.lightrag.chunk_entity_relation_graph
         if hasattr(kg, "get_all_labels"):
@@ -145,6 +160,9 @@ class GraphManager:
 
     async def get_popular_labels(self, kb: KBInstance, limit: int = 20) -> list[dict[str, Any]]:
         """Get popular entity labels using native storage method."""
+        if not kb.graph_enabled:
+            return []
+
         await self._mgr._ensure_rag_initialized(kb)
         kg = kb.rag.lightrag.chunk_entity_relation_graph
         if hasattr(kg, "get_popular_labels"):

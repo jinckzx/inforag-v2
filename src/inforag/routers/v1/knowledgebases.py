@@ -75,7 +75,14 @@ async def _kb_response(mgr: KnowledgebaseManager, kb) -> dict:
         "name": kb.name,
         "description": kb.description,
         "status": KnowledgebaseStatus.ACTIVE,
+        "graph_enabled": kb.graph_enabled,
         "document_count": doc_count,
+        "llm_model": kb.llm_model,
+        "llm_api_base": kb.llm_api_base,
+        "embedding_model": kb.embedding_model,
+        "embedding_api_base": kb.embedding_api_base,
+        "embedding_dimensions": kb.embedding_dimensions,
+        "embedding_max_tokens": kb.embedding_max_tokens,
         "created_at": kb.created_at,
         "updated_at": kb.updated_at,
     }
@@ -99,7 +106,18 @@ async def create_knowledgebase(
     _auth: str = Depends(verify_api_key),
 ):
     """Create a new knowledgebase."""
-    kb = await mgr.create_kb(request.name, request.description)
+    kb = await mgr.create_kb(
+        request.name, request.description,
+        graph_enabled=request.graph_enabled,
+        llm_model=request.llm_model,
+        llm_api_base=request.llm_api_base,
+        llm_api_key=request.llm_api_key,
+        embedding_model=request.embedding_model,
+        embedding_api_base=request.embedding_api_base,
+        embedding_api_key=request.embedding_api_key,
+        embedding_dimensions=request.embedding_dimensions,
+        embedding_max_tokens=request.embedding_max_tokens,
+    )
     return await _kb_response(mgr, kb)
 
 
@@ -167,7 +185,8 @@ async def update_knowledgebase(
     _auth: str = Depends(verify_api_key),
 ):
     """Update knowledgebase name and/or description."""
-    kb = await mgr.update_kb(kb_id, name=request.name, description=request.description)
+    update_fields = request.model_dump(exclude_none=True)
+    kb = await mgr.update_kb(kb_id, **update_fields)
     return await _kb_response(mgr, kb)
 
 
