@@ -10,6 +10,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from inforag.services.document_manager import DocumentManager
+
 
 # ---------------------------------------------------------------------------
 # Shared mock setup for pdfplumber and fitz (PyMuPDF)
@@ -35,11 +37,6 @@ class TestDetectImagePagesEmbedded:
     """Test _detect_image_pages_embedded using mocked pdfplumber."""
 
     def test_pages_with_images_detected(self, mock_pdfplumber):
-        # Re-import to pick up mocked pdfplumber
-        import importlib
-        import inforag.services.kb_manager as km
-        importlib.reload(km)
-
         mock_page_0 = MagicMock()
         mock_page_0.images = []
         mock_page_1 = MagicMock()
@@ -55,14 +52,10 @@ class TestDetectImagePagesEmbedded:
         mock_pdf.__exit__ = MagicMock(return_value=False)
         mock_pdfplumber.open.return_value = mock_pdf
 
-        result = km.KnowledgebaseManager._detect_image_pages_embedded("test.pdf")
+        result = DocumentManager._detect_image_pages_embedded("test.pdf")
         assert result == {1, 3}
 
     def test_no_image_pages(self, mock_pdfplumber):
-        import importlib
-        import inforag.services.kb_manager as km
-        importlib.reload(km)
-
         mock_page = MagicMock()
         mock_page.images = []
 
@@ -72,14 +65,10 @@ class TestDetectImagePagesEmbedded:
         mock_pdf.__exit__ = MagicMock(return_value=False)
         mock_pdfplumber.open.return_value = mock_pdf
 
-        result = km.KnowledgebaseManager._detect_image_pages_embedded("test.pdf")
+        result = DocumentManager._detect_image_pages_embedded("test.pdf")
         assert result == set()
 
     def test_all_image_pages(self, mock_pdfplumber):
-        import importlib
-        import inforag.services.kb_manager as km
-        importlib.reload(km)
-
         mock_page = MagicMock()
         mock_page.images = [{"x0": 0}]
 
@@ -89,7 +78,7 @@ class TestDetectImagePagesEmbedded:
         mock_pdf.__exit__ = MagicMock(return_value=False)
         mock_pdfplumber.open.return_value = mock_pdf
 
-        result = km.KnowledgebaseManager._detect_image_pages_embedded("test.pdf")
+        result = DocumentManager._detect_image_pages_embedded("test.pdf")
         assert result == {0, 1, 2}
 
 
@@ -97,10 +86,6 @@ class TestDetectImagePagesRender:
     """Test _detect_image_pages_render using mocked PyMuPDF."""
 
     def test_raster_images_detected(self, mock_fitz):
-        import importlib
-        import inforag.services.kb_manager as km
-        importlib.reload(km)
-
         mock_page_0 = MagicMock()
         mock_page_0.get_images.return_value = []
         mock_page_0.get_drawings.return_value = []
@@ -113,14 +98,10 @@ class TestDetectImagePagesRender:
         mock_doc.__getitem__ = MagicMock(side_effect=[mock_page_0, mock_page_1])
         mock_fitz.open.return_value = mock_doc
 
-        result = km.KnowledgebaseManager._detect_image_pages_render("test.pdf")
+        result = DocumentManager._detect_image_pages_render("test.pdf")
         assert result == {1}
 
     def test_vector_drawings_detected(self, mock_fitz):
-        import importlib
-        import inforag.services.kb_manager as km
-        importlib.reload(km)
-
         mock_page = MagicMock()
         mock_page.get_images.return_value = []
         mock_page.get_drawings.return_value = [{}] * 10
@@ -130,14 +111,10 @@ class TestDetectImagePagesRender:
         mock_doc.__getitem__ = MagicMock(return_value=mock_page)
         mock_fitz.open.return_value = mock_doc
 
-        result = km.KnowledgebaseManager._detect_image_pages_render("test.pdf")
+        result = DocumentManager._detect_image_pages_render("test.pdf")
         assert result == {0}
 
     def test_few_drawings_not_detected(self, mock_fitz):
-        import importlib
-        import inforag.services.kb_manager as km
-        importlib.reload(km)
-
         mock_page = MagicMock()
         mock_page.get_images.return_value = []
         mock_page.get_drawings.return_value = [{}] * 3
@@ -147,7 +124,7 @@ class TestDetectImagePagesRender:
         mock_doc.__getitem__ = MagicMock(return_value=mock_page)
         mock_fitz.open.return_value = mock_doc
 
-        result = km.KnowledgebaseManager._detect_image_pages_render("test.pdf")
+        result = DocumentManager._detect_image_pages_render("test.pdf")
         assert result == set()
 
 
@@ -155,10 +132,6 @@ class TestAutoVlmExtractTextPages:
     """Test _auto_vlm_extract_text_pages using mocked pdfplumber."""
 
     def test_extracts_text_and_tables(self, mock_pdfplumber):
-        import importlib
-        import inforag.services.kb_manager as km
-        importlib.reload(km)
-
         mock_page = MagicMock()
         mock_page.extract_tables.return_value = [
             [["Col1", "Col2"], ["val1", "val2"]]
@@ -175,7 +148,7 @@ class TestAutoVlmExtractTextPages:
         mock_pdf.__exit__ = MagicMock(return_value=False)
         mock_pdfplumber.open.return_value = mock_pdf
 
-        result = km.KnowledgebaseManager._auto_vlm_extract_text_pages("test.pdf", {0})
+        result = DocumentManager._auto_vlm_extract_text_pages("test.pdf", {0})
         assert len(result) == 2
         types = {b["type"] for b in result}
         assert "table" in types
@@ -183,10 +156,6 @@ class TestAutoVlmExtractTextPages:
         assert all(b["page_idx"] == 0 for b in result)
 
     def test_only_specified_pages(self, mock_pdfplumber):
-        import importlib
-        import inforag.services.kb_manager as km
-        importlib.reload(km)
-
         pages = []
         for text in ["Page zero", "Page one", "Page two"]:
             p = MagicMock()
@@ -200,7 +169,7 @@ class TestAutoVlmExtractTextPages:
         mock_pdf.__exit__ = MagicMock(return_value=False)
         mock_pdfplumber.open.return_value = mock_pdf
 
-        result = km.KnowledgebaseManager._auto_vlm_extract_text_pages("test.pdf", {0, 2})
+        result = DocumentManager._auto_vlm_extract_text_pages("test.pdf", {0, 2})
         assert len(result) == 2
         page_indices = {b["page_idx"] for b in result}
         assert page_indices == {0, 2}
@@ -210,10 +179,6 @@ class TestAutoVlmRenderPages:
     """Test _auto_vlm_render_pages using mocked PyMuPDF."""
 
     def test_renders_specified_pages(self, mock_fitz, tmp_path):
-        import importlib
-        import inforag.services.kb_manager as km
-        importlib.reload(km)
-
         mock_pix = MagicMock()
         mock_page = MagicMock()
         mock_page.get_pixmap.return_value = mock_pix
@@ -223,7 +188,7 @@ class TestAutoVlmRenderPages:
         mock_doc.__getitem__ = MagicMock(return_value=mock_page)
         mock_fitz.open.return_value = mock_doc
 
-        result = km.KnowledgebaseManager._auto_vlm_render_pages(
+        result = DocumentManager._auto_vlm_render_pages(
             "test.pdf", [1, 3], str(tmp_path),
         )
 
@@ -280,7 +245,7 @@ class TestAutoVlmProcessDocument:
         pdf_path.write_bytes(b"fake pdf")
 
         with (
-            patch.object(manager, "_auto_vlm_process_pdf", new_callable=AsyncMock) as mock_process,
+            patch.object(manager._document, "_auto_vlm_process_pdf", new_callable=AsyncMock) as mock_process,
             patch.object(manager, "_ensure_rag_initialized", new_callable=AsyncMock),
         ):
             mock_process.return_value = None
@@ -294,7 +259,7 @@ class TestAutoVlmProcessDocument:
         img_path.write_bytes(b"fake image")
 
         with (
-            patch.object(manager, "_vlm_extract_content", new_callable=AsyncMock) as mock_vlm,
+            patch.object(manager._document, "_vlm_extract_content", new_callable=AsyncMock) as mock_vlm,
             patch.object(manager, "_ensure_rag_initialized", new_callable=AsyncMock),
         ):
             mock_vlm.return_value = [{"type": "text", "content": "extracted", "page_idx": 0}]
@@ -381,12 +346,12 @@ class TestAutoVlmProcessPdf:
         ]
 
         with (
-            patch.object(manager, "_detect_image_pages_embedded", return_value=set()),
-            patch.object(manager, "_get_pdf_page_count", return_value=2),
-            patch.object(manager, "_auto_vlm_extract_text_pages", return_value=text_content),
-            patch.object(manager, "_vlm_extract_content", new_callable=AsyncMock) as mock_vlm,
+            patch.object(manager._document, "_detect_image_pages_embedded", return_value=set()),
+            patch.object(manager._document, "_get_pdf_page_count", return_value=2),
+            patch.object(manager._document, "_auto_vlm_extract_text_pages", return_value=text_content),
+            patch.object(manager._document, "_vlm_extract_content", new_callable=AsyncMock) as mock_vlm,
         ):
-            await manager._auto_vlm_process_pdf(pdf_path, mock_kb, "doc-1")
+            await manager._document._auto_vlm_process_pdf(pdf_path, mock_kb, "doc-1")
             mock_vlm.assert_not_called()
             mock_kb.rag.insert_content_list.assert_called_once()
             args = mock_kb.rag.insert_content_list.call_args
@@ -403,13 +368,13 @@ class TestAutoVlmProcessPdf:
         ]
 
         with (
-            patch.object(manager, "_detect_image_pages_embedded", return_value={0, 1}),
-            patch.object(manager, "_get_pdf_page_count", return_value=2),
-            patch.object(manager, "_auto_vlm_extract_text_pages") as mock_text,
-            patch.object(manager, "_auto_vlm_render_pages", return_value=["p0.png", "p1.png"]),
-            patch.object(manager, "_vlm_extract_content", new_callable=AsyncMock, return_value=vlm_content),
+            patch.object(manager._document, "_detect_image_pages_embedded", return_value={0, 1}),
+            patch.object(manager._document, "_get_pdf_page_count", return_value=2),
+            patch.object(manager._document, "_auto_vlm_extract_text_pages") as mock_text,
+            patch.object(manager._document, "_auto_vlm_render_pages", return_value=["p0.png", "p1.png"]),
+            patch.object(manager._document, "_vlm_extract_content", new_callable=AsyncMock, return_value=vlm_content),
         ):
-            await manager._auto_vlm_process_pdf(pdf_path, mock_kb, "doc-1")
+            await manager._document._auto_vlm_process_pdf(pdf_path, mock_kb, "doc-1")
             mock_text.assert_not_called()
             mock_kb.rag.insert_content_list.assert_called_once()
 
@@ -427,13 +392,13 @@ class TestAutoVlmProcessPdf:
         ]
 
         with (
-            patch.object(manager, "_detect_image_pages_embedded", return_value={1}),
-            patch.object(manager, "_get_pdf_page_count", return_value=3),
-            patch.object(manager, "_auto_vlm_extract_text_pages", return_value=text_content),
-            patch.object(manager, "_auto_vlm_render_pages", return_value=["p1.png"]),
-            patch.object(manager, "_vlm_extract_content", new_callable=AsyncMock, return_value=vlm_content),
+            patch.object(manager._document, "_detect_image_pages_embedded", return_value={1}),
+            patch.object(manager._document, "_get_pdf_page_count", return_value=3),
+            patch.object(manager._document, "_auto_vlm_extract_text_pages", return_value=text_content),
+            patch.object(manager._document, "_auto_vlm_render_pages", return_value=["p1.png"]),
+            patch.object(manager._document, "_vlm_extract_content", new_callable=AsyncMock, return_value=vlm_content),
         ):
-            await manager._auto_vlm_process_pdf(pdf_path, mock_kb, "doc-1")
+            await manager._document._auto_vlm_process_pdf(pdf_path, mock_kb, "doc-1")
 
             mock_kb.rag.insert_content_list.assert_called_once()
             inserted = mock_kb.rag.insert_content_list.call_args.kwargs["content_list"]
@@ -453,14 +418,14 @@ class TestAutoVlmProcessPdf:
         pdf_path = str(tmp_path / "charts.pdf")
 
         with (
-            patch.object(manager, "_detect_image_pages_render", return_value=set()) as mock_render,
-            patch.object(manager, "_detect_image_pages_embedded") as mock_embedded,
-            patch.object(manager, "_get_pdf_page_count", return_value=1),
-            patch.object(manager, "_auto_vlm_extract_text_pages", return_value=[
+            patch.object(manager._document, "_detect_image_pages_render", return_value=set()) as mock_render,
+            patch.object(manager._document, "_detect_image_pages_embedded") as mock_embedded,
+            patch.object(manager._document, "_get_pdf_page_count", return_value=1),
+            patch.object(manager._document, "_auto_vlm_extract_text_pages", return_value=[
                 {"type": "text", "content": "text", "page_idx": 0},
             ]),
         ):
-            await manager._auto_vlm_process_pdf(pdf_path, mock_kb, "doc-1")
+            await manager._document._auto_vlm_process_pdf(pdf_path, mock_kb, "doc-1")
             mock_render.assert_called_once()
             mock_embedded.assert_not_called()
 
@@ -470,9 +435,9 @@ class TestAutoVlmProcessPdf:
         pdf_path = str(tmp_path / "blank.pdf")
 
         with (
-            patch.object(manager, "_detect_image_pages_embedded", return_value=set()),
-            patch.object(manager, "_get_pdf_page_count", return_value=1),
-            patch.object(manager, "_auto_vlm_extract_text_pages", return_value=[]),
+            patch.object(manager._document, "_detect_image_pages_embedded", return_value=set()),
+            patch.object(manager._document, "_get_pdf_page_count", return_value=1),
+            patch.object(manager._document, "_auto_vlm_extract_text_pages", return_value=[]),
         ):
             with pytest.raises(ValueError, match="no content"):
-                await manager._auto_vlm_process_pdf(pdf_path, mock_kb, "doc-1")
+                await manager._document._auto_vlm_process_pdf(pdf_path, mock_kb, "doc-1")

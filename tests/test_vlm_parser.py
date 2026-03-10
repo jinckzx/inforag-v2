@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from inforag.services.document_manager import DocumentManager
 from inforag.services.kb_manager import (
     KnowledgebaseManager,
     VLM_EXTRACTION_PROMPT,
@@ -85,7 +86,7 @@ class TestVLMConvertToImages:
         img = tmp_path / "photo.png"
         img.write_bytes(b"\x89PNG fake image data")
 
-        result = KnowledgebaseManager._vlm_convert_to_images(str(img), str(tmp_path))
+        result = DocumentManager._vlm_convert_to_images(str(img), str(tmp_path))
 
         assert result == [str(img)]
 
@@ -94,7 +95,7 @@ class TestVLMConvertToImages:
         for ext in VLM_IMAGE_EXTENSIONS:
             img = tmp_path / f"test{ext}"
             img.write_bytes(b"fake image data")
-            result = KnowledgebaseManager._vlm_convert_to_images(str(img), str(tmp_path))
+            result = DocumentManager._vlm_convert_to_images(str(img), str(tmp_path))
             assert result == [str(img)], f"Failed for extension {ext}"
 
     def test_pdf_converts_to_page_images(self, tmp_path):
@@ -116,7 +117,7 @@ class TestVLMConvertToImages:
         mock_fitz.Matrix.return_value = MagicMock()
 
         with patch.dict("sys.modules", {"fitz": mock_fitz}):
-            result = KnowledgebaseManager._vlm_convert_to_images(
+            result = DocumentManager._vlm_convert_to_images(
                 str(pdf_path), str(tmp_path)
             )
 
@@ -131,7 +132,7 @@ class TestVLMConvertToImages:
 
         with patch.dict("sys.modules", {"fitz": None}):
             with pytest.raises(ImportError, match="PyMuPDF"):
-                KnowledgebaseManager._vlm_convert_to_images(str(pdf_path), str(tmp_path))
+                DocumentManager._vlm_convert_to_images(str(pdf_path), str(tmp_path))
 
 
 # ---------------------------------------------------------------------------
@@ -147,41 +148,41 @@ class TestVLMParseResponse:
             "text_content": "Hello world",
             "tables": [{"markdown": "| A | B |\n|---|---|\n| 1 | 2 |"}],
         })
-        result = KnowledgebaseManager._vlm_parse_response(response, "page_0.png")
+        result = DocumentManager._vlm_parse_response(response, "page_0.png")
         assert result["text_content"] == "Hello world"
         assert len(result["tables"]) == 1
 
     def test_json_with_code_fences(self):
         response = '```json\n{"text_content": "Fenced", "tables": []}\n```'
-        result = KnowledgebaseManager._vlm_parse_response(response, "page_0.png")
+        result = DocumentManager._vlm_parse_response(response, "page_0.png")
         assert result["text_content"] == "Fenced"
 
     def test_json_with_bare_fences(self):
         response = '```\n{"text_content": "Bare fenced", "tables": []}\n```'
-        result = KnowledgebaseManager._vlm_parse_response(response, "page_0.png")
+        result = DocumentManager._vlm_parse_response(response, "page_0.png")
         assert result["text_content"] == "Bare fenced"
 
     def test_invalid_json_returns_raw_text(self):
         response = "This is not JSON at all"
-        result = KnowledgebaseManager._vlm_parse_response(response, "page_0.png")
+        result = DocumentManager._vlm_parse_response(response, "page_0.png")
         assert result["text_content"] == "This is not JSON at all"
         assert result["tables"] == []
 
     def test_non_dict_json_returns_as_text(self):
         response = '"just a string"'
-        result = KnowledgebaseManager._vlm_parse_response(response, "page_0.png")
+        result = DocumentManager._vlm_parse_response(response, "page_0.png")
         assert result["text_content"] == "just a string"
         assert result["tables"] == []
 
     def test_empty_content(self):
         response = json.dumps({"text_content": "", "tables": []})
-        result = KnowledgebaseManager._vlm_parse_response(response, "page_0.png")
+        result = DocumentManager._vlm_parse_response(response, "page_0.png")
         assert result["text_content"] == ""
         assert result["tables"] == []
 
     def test_whitespace_around_json(self):
         response = '  \n  {"text_content": "Padded", "tables": []}  \n  '
-        result = KnowledgebaseManager._vlm_parse_response(response, "page_0.png")
+        result = DocumentManager._vlm_parse_response(response, "page_0.png")
         assert result["text_content"] == "Padded"
 
 
@@ -216,8 +217,8 @@ class TestVLMExtractContent:
 
         kb = MagicMock()
 
-        with patch.object(KnowledgebaseManager, "_vlm_call_vision", mock_vlm_call):
-            result = await manager._vlm_extract_content([str(img1), str(img2)], kb)
+        with patch.object(DocumentManager, "_vlm_call_vision", mock_vlm_call):
+            result = await manager._document._vlm_extract_content([str(img1), str(img2)], kb)
 
         # Should have 3 blocks: text+table from page 0, text from page 1
         assert len(result) == 3
@@ -240,8 +241,8 @@ class TestVLMExtractContent:
 
         kb = MagicMock()
 
-        with patch.object(KnowledgebaseManager, "_vlm_call_vision", mock_vlm_call):
-            result = await manager._vlm_extract_content(imgs, kb)
+        with patch.object(DocumentManager, "_vlm_call_vision", mock_vlm_call):
+            result = await manager._document._vlm_extract_content(imgs, kb)
 
         page_indices = [b["page_idx"] for b in result]
         assert page_indices == sorted(page_indices)
@@ -257,8 +258,8 @@ class TestVLMExtractContent:
 
         kb = MagicMock()
 
-        with patch.object(KnowledgebaseManager, "_vlm_call_vision", mock_vlm_call):
-            result = await manager._vlm_extract_content([str(img)], kb)
+        with patch.object(DocumentManager, "_vlm_call_vision", mock_vlm_call):
+            result = await manager._document._vlm_extract_content([str(img)], kb)
 
         assert result == []
 
@@ -287,7 +288,7 @@ class TestVLMCallVision:
         with patch(
             "lightrag.llm.openai.openai_complete_if_cache", mock_complete
         ):
-            result = await manager._vlm_call_vision(str(img), kb)
+            result = await manager._document._vlm_call_vision(str(img), kb)
 
         assert result["text_content"] == "Extracted text"
         # Verify multimodal messages were constructed
@@ -317,7 +318,7 @@ class TestVLMCallVision:
         with patch(
             "lightrag.llm.openai.openai_complete_if_cache", mock_complete
         ):
-            result = await manager._vlm_call_vision(str(img), kb)
+            result = await manager._document._vlm_call_vision(str(img), kb)
 
         assert captured["model"] == "gpt-4o"
         assert captured["api_key"] == "test-vision-key"
@@ -362,10 +363,10 @@ class TestProcessDocumentVLM:
         ]
 
         with patch.object(
-            KnowledgebaseManager, "_vlm_convert_to_images",
+            DocumentManager, "_vlm_convert_to_images",
             return_value=[str(tmp_path / "page_0.png")],
         ), patch.object(
-            manager, "_vlm_extract_content",
+            manager._document, "_vlm_extract_content",
             new_callable=AsyncMock,
             return_value=content_blocks,
         ):
@@ -403,10 +404,10 @@ class TestProcessDocumentVLM:
         ]
 
         with patch.object(
-            KnowledgebaseManager, "_vlm_convert_to_images",
+            DocumentManager, "_vlm_convert_to_images",
             return_value=[str(img_path)],
         ), patch.object(
-            manager, "_vlm_extract_content",
+            manager._document, "_vlm_extract_content",
             new_callable=AsyncMock,
             return_value=content_blocks,
         ):
@@ -519,10 +520,10 @@ class TestProcessDocumentVLM:
         manager._db = None
 
         with patch.object(
-            KnowledgebaseManager, "_vlm_convert_to_images",
+            DocumentManager, "_vlm_convert_to_images",
             return_value=[str(tmp_path / "page_0.png")],
         ), patch.object(
-            manager, "_vlm_extract_content",
+            manager._document, "_vlm_extract_content",
             new_callable=AsyncMock,
             return_value=[],
         ):
