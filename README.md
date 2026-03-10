@@ -7,13 +7,15 @@ Built on [FastAPI](https://fastapi.tiangolo.com/) + [LightRAG](https://github.co
 ## Features
 
 - **Multi-Knowledgebase** — Create isolated knowledge bases, each with its own documents, metadata, and RAG engine
+- **Per-KB Model Configuration** — Override LLM and embedding models at the knowledgebase level, with fallback to global defaults
+- **Per-KB Graph Control** — Enable or disable knowledge graph extraction per KB (default: enabled)
 - **Four-Mode Document Parsing** — `text` (lightweight, ~2MB), `vlm` (vision model, ~15MB), `auto-vlm` (per-page hybrid: text + VLM), `external-ocr` (PaddleOCR+Docling, ~1GB+)
 - **6 Query Modes** — local, global, hybrid, naive, mix, bypass
 - **Streaming Responses** — NDJSON streaming for real-time query output
 - **Knowledge Graph** — Per-KB entity/relationship extraction with graph query endpoints
 - **Custom Metadata** — Define typed fields (string/number/date) per KB, assign to documents, filter queries by metadata
 - **Configurable Storage Backends** — All 4 LightRAG storage dimensions (vector, graph, KV, doc_status) are configurable for horizontal scaling
-- **Configurable Vector DB** — NanoVectorDB (default), Qdrant, Milvus, PostgreSQL/pgvector, MongoDB Atlas, FAISS
+- **Configurable Vector DB** — NanoVectorDB (default), Qdrant, Milvus, PostgreSQL/pgvector, MongoDB Atlas, FAISS, Weaviate, Elasticsearch
 - **Multi-KB Query** — Fan-out queries across multiple KBs with LLM-powered answer merging
 - **Batch Upload** — Upload and process multiple documents in a single operation
 - **VLM-Enhanced Queries** — Vision-language model support for image-aware retrieval
@@ -152,6 +154,42 @@ curl -X POST http://localhost:8000/api/v1/knowledgebases \
   -d '{"name": "My KB", "description": "Product documentation"}'
 ```
 
+#### Per-KB Model Configuration
+
+Each KB can optionally override the global LLM and embedding settings. If not set, the KB uses the global env defaults.
+
+```bash
+curl -X POST http://localhost:8000/api/v1/knowledgebases \
+  -H "Content-Type: application/json" \
+  -d '{
+    "name": "Custom Model KB",
+    "description": "Uses a different LLM and embedding model",
+    "llm_model": "gpt-4o",
+    "llm_api_base": "https://api.openai.com/v1",
+    "llm_api_key": "sk-...",
+    "embedding_model": "text-embedding-3-large",
+    "embedding_api_base": "https://api.openai.com/v1",
+    "embedding_api_key": "sk-...",
+    "embedding_dimensions": 3072,
+    "embedding_max_tokens": 8192,
+    "graph_enabled": true
+  }'
+```
+
+| Field | Default | Description |
+|-------|---------|-------------|
+| `llm_model` | global `LLM_MODEL` | LLM model for this KB |
+| `llm_api_base` | global `LLM_API_BASE` | LLM API base URL |
+| `llm_api_key` | global `LLM_API_KEY` | LLM API key (not returned in responses) |
+| `embedding_model` | global `EMBEDDING_MODEL` | Embedding model for this KB |
+| `embedding_api_base` | global `EMBEDDING_API_BASE` | Embedding API base URL |
+| `embedding_api_key` | global `EMBEDDING_API_KEY` | Embedding API key (not returned in responses) |
+| `embedding_dimensions` | global `EMBEDDING_DIMENSIONS` | Embedding vector dimensions |
+| `embedding_max_tokens` | global `EMBEDDING_MAX_TOKENS` | Max tokens for embedding |
+| `graph_enabled` | `true` | Enable/disable knowledge graph extraction |
+
+Model config can also be updated via `PATCH /api/v1/knowledgebases/{id}`. Changing model config triggers RAG re-initialization for the KB.
+
 ### Upload a Document
 
 ```bash
@@ -261,7 +299,7 @@ Check parser status: `GET /api/v1/config/parsers`
 
 ## Vector DB Backends
 
-InfoRAG supports 6 vector database backends via LightRAG. Set `VECTOR_STORAGE` in `.env`:
+InfoRAG supports 8 vector database backends. The first 6 are built into LightRAG; Weaviate and Elasticsearch are InfoRAG external adapters (registered at import time, no LightRAG source modifications). Set `VECTOR_STORAGE` in `.env`:
 
 | Backend | `VECTOR_STORAGE` Value | Required Env Vars | Metadata Filter |
 |---------|----------------------|-------------------|-----------------|
@@ -271,11 +309,40 @@ InfoRAG supports 6 vector database backends via LightRAG. Set `VECTOR_STORAGE` i
 | Milvus | `MilvusVectorDBStorage` | `MILVUS_URI` | Native |
 | Qdrant | `QdrantVectorDBStorage` | `QDRANT_URL` | Native |
 | MongoDB Atlas | `MongoVectorDBStorage` | `MONGO_URI`, `MONGO_DATABASE` | Native |
+| Weaviate | `WeaviateVectorDBStorage` | `WEAVIATE_URL` | Native |
+| Elasticsearch | `ElasticVectorDBStorage` | `ELASTICSEARCH_URL` | Native |
 
 Example — switch to Qdrant:
 ```env
 VECTOR_STORAGE=QdrantVectorDBStorage
 QDRANT_URL=http://localhost:6333
+```
+
+Example — switch to Weaviate:
+```env
+VECTOR_STORAGE=WeaviateVectorDBStorage
+WEAVIATE_URL=http://localhost:8080
+# Optional:
+WEAVIATE_API_KEY=your-key
+WEAVIATE_GRPC_HOST=localhost
+WEAVIATE_GRPC_PORT=50051
+```
+
+Example — switch to Elasticsearch:
+```env
+VECTOR_STORAGE=ElasticVectorDBStorage
+ELASTICSEARCH_URL=http://localhost:9200
+# Optional:
+ELASTICSEARCH_API_KEY=your-key
+# Or username/password:
+ELASTICSEARCH_USERNAME=elastic
+ELASTICSEARCH_PASSWORD=changeme
+```
+
+**External adapter install:** Weaviate and Elasticsearch require their client libraries:
+```bash
+pip install weaviate-client>=4.0.0        # For Weaviate
+pip install elasticsearch[async]>=8.0.0   # For Elasticsearch
 ```
 
 Check active backend: `GET /api/v1/config/vector-backends`
@@ -299,12 +366,12 @@ LightRAG uses 4 storage systems. By default, 3 of them store data as local files
 
 ### Remote Backend Options
 
-| Dimension | PostgreSQL | Neo4j | MongoDB | Redis |
-|-----------|-----------|-------|---------|-------|
-| Graph | `PGGraphStorage` | `Neo4JStorage` | `MongoGraphStorage` | — |
-| KV | `PGKVStorage` | — | `MongoKVStorage` | `RedisKVStorage` |
-| Doc Status | `PGDocStatusStorage` | — | `MongoDocStatusStorage` | `RedisDocStatusStorage` |
-| Vector | `PGVectorStorage` | — | `MongoVectorDBStorage` | — |
+| Dimension | PostgreSQL | Neo4j | MongoDB | Redis | Other |
+|-----------|-----------|-------|---------|-------|-------|
+| Graph | `PGGraphStorage` | `Neo4JStorage` | `MongoGraphStorage` | — | — |
+| KV | `PGKVStorage` | — | `MongoKVStorage` | `RedisKVStorage` | — |
+| Doc Status | `PGDocStatusStorage` | — | `MongoDocStatusStorage` | `RedisDocStatusStorage` | — |
+| Vector | `PGVectorStorage` | — | `MongoVectorDBStorage` | — | Qdrant, Milvus, Weaviate, Elasticsearch |
 
 LightRAG reads connection env vars directly (e.g., `NEO4J_URI`, `POSTGRES_USER`, `REDIS_URI`).
 
@@ -516,7 +583,7 @@ Install driver: `pip install -e ".[pg]"`
 ```bash
 pip install -e ".[dev]"
 
-# All tests (352 unit + 26 integration + 40 E2E)
+# All tests (350+ unit + 45 integration + 40 E2E)
 python -m pytest tests/ -v
 
 # Unit tests only (fast, no real RAG init)
@@ -529,7 +596,7 @@ python -m pytest tests/integration/ -v
 python scripts/e2e_test.py
 ```
 
-400+ unit tests covering all KB-scoped endpoints, DB operations, metadata, knowledge graph, vector/storage backends, horizontal scaling, distributed locking, auth, parsers (pdfplumber tables, pypdf fallback, text + vlm + auto-vlm + external-ocr modes), upload security, batch limits, graph optimization, RAG initialization, KB lifecycle, and document processing.
+400+ tests covering all KB-scoped endpoints, DB operations, metadata, knowledge graph, vector/storage backends (including Weaviate and Elasticsearch adapters), horizontal scaling, distributed locking, auth, parsers (pdfplumber tables, pypdf fallback, text + vlm + auto-vlm + external-ocr modes), upload security, batch upload/ingestion, graph optimization, RAG initialization, KB lifecycle, per-KB model configuration, and document processing.
 
 ### Lint
 
@@ -556,13 +623,22 @@ src/inforag/
   routers/v1/          # API endpoint handlers (health, knowledgebases, kb_graph, batch, multi_query, images)
   services/            # Business logic
     rag_service.py     # Init/config/health wrapper (thin)
-    kb_manager.py      # All business logic (documents, queries, graph, metadata)
+    kb_manager.py      # Facade: KB CRUD, RAG init, delegates to sub-managers
+    document_manager.py  # Document CRUD, upload, processing, VLM pipelines
+    query_manager.py     # Query, streaming, context-only, multi-KB merge
+    graph_manager.py     # Graph stats, entities, labels, subgraph
+    metadata_manager.py  # Metadata field CRUD, doc metadata, filtering
+    batch_manager.py     # Batch upload, processing, status tracking
+  storage/             # External vector DB adapters
+    weaviate_vector.py # Weaviate adapter (requires weaviate-client)
+    elastic_vector.py  # Elasticsearch adapter (requires elasticsearch)
+    null_graph.py      # No-op graph storage (graph_enabled=false)
   parser/              # Document parsers (hybrid, simple, ppstructure)
   middleware/          # Request ID middleware
 tests/
   conftest.py          # Unit test fixtures (MockRAGService, MockKBManager)
-  test_*.py            # 15 unit test files (352+ tests)
-  integration/         # 26 integration tests (real RAG + DB, mocked LLM)
+  test_*.py            # 16+ unit test files (350+ tests)
+  integration/         # 45 integration tests (real RAG + DB, mocked LLM, batch ingestion)
 scripts/
   e2e_test.py          # 40-test E2E suite against live server
   pg_schema.sql        # PostgreSQL DDL
