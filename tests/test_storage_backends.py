@@ -23,7 +23,7 @@ class TestStorageBackendRegistries:
     """Verify each registry has the correct backends listed."""
 
     def test_vector_backends_count(self):
-        assert len(VECTOR_BACKENDS) == 6
+        assert len(VECTOR_BACKENDS) == 8
 
     def test_graph_backends_count(self):
         assert len(GRAPH_BACKENDS) == 5
@@ -41,6 +41,7 @@ class TestStorageBackendRegistries:
         expected = {
             "NanoVectorDBStorage", "FaissVectorDBStorage", "PGVectorStorage",
             "MilvusVectorDBStorage", "QdrantVectorDBStorage", "MongoVectorDBStorage",
+            "WeaviateVectorDBStorage", "ElasticVectorDBStorage",
         }
         assert set(VECTOR_BACKENDS.keys()) == expected
 
@@ -201,7 +202,7 @@ class TestGetAllStorageInfo:
             kv_storage="JsonKVStorage",
             doc_status_storage="JsonDocStatusStorage",
         )
-        assert len(result["vector"]["backends"]) == 6
+        assert len(result["vector"]["backends"]) == 8
         assert len(result["graph"]["backends"]) == 5
         assert len(result["kv"]["backends"]) == 4
         assert len(result["doc_status"]["backends"]) == 4

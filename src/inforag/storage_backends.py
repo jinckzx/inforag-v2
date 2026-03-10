@@ -73,6 +73,20 @@ VECTOR_BACKENDS: dict[str, StorageBackendInfo] = {
         required_env_vars=["MONGO_URI", "MONGO_DATABASE"],
         description="MongoDB Atlas Vector Search.",
     ),
+    "WeaviateVectorDBStorage": StorageBackendInfo(
+        name="Weaviate",
+        class_name="WeaviateVectorDBStorage",
+        is_local=False,
+        required_env_vars=["WEAVIATE_URL"],
+        description="Weaviate vector database. Requires: pip install weaviate-client>=4.0.0",
+    ),
+    "ElasticVectorDBStorage": StorageBackendInfo(
+        name="Elasticsearch",
+        class_name="ElasticVectorDBStorage",
+        is_local=False,
+        required_env_vars=["ELASTICSEARCH_URL"],
+        description="Elasticsearch with dense_vector. Requires: pip install elasticsearch[async]>=8.0.0",
+    ),
 }
 
 # ---------------------------------------------------------------------------

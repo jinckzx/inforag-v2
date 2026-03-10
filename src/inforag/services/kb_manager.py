@@ -30,6 +30,7 @@ from inforag.exceptions import (
     KnowledgebaseNotFoundError,
 )
 from inforag.parser.hybrid_parser import HybridParser
+import inforag.storage  # noqa: F401 — triggers STORAGES registration for external adapters
 
 logger = logging.getLogger(__name__)
 
