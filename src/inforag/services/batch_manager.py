@@ -132,17 +132,29 @@ class BatchManager:
         if self._mgr._db is not None:
             async with self._mgr._get_session() as session:
                 batch_repo = BatchRepository(session)
+                doc_repo = DocumentRepository(session)
                 rows, _ = await batch_repo.list_by_kb(kb.kb_id, page=1, page_size=10000)
-                return [
-                    {
+                batches = []
+                for row in rows:
+                    docs = await doc_repo.list_by_batch(row.id)
+                    batches.append({
                         "batch_id": row.id,
                         "kb_id": row.kb_id,
                         "status": row.status,
+                        "documents": [
+                            {
+                                "doc_id": d.id,
+                                "filename": d.filename,
+                                "status": d.status,
+                                "size_bytes": d.size_bytes,
+                                "error_message": d.error_message,
+                            }
+                            for d in docs
+                        ],
                         "created_at": row.created_at.isoformat() if row.created_at else None,
                         "updated_at": row.updated_at.isoformat() if row.updated_at else None,
-                    }
-                    for row in rows
-                ]
+                    })
+                return batches
 
         # In-memory fallback
         return [b for b in self._mem_batches.values() if b["kb_id"] == kb.kb_id]
