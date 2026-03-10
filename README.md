@@ -190,6 +190,37 @@ curl -X POST http://localhost:8000/api/v1/knowledgebases \
 
 Model config can also be updated via `PATCH /api/v1/knowledgebases/{id}`. Changing model config triggers RAG re-initialization for the KB.
 
+#### Per-KB Graph Isolation
+
+By default, every KB builds a knowledge graph during document ingestion — LightRAG extracts entities and relationships, stores them in the graph backend, and uses them for `local`, `global`, `hybrid`, and `mix` query modes.
+
+Setting `graph_enabled: false` disables graph extraction for that KB:
+
+```bash
+# Create a KB without knowledge graph
+curl -X POST http://localhost:8000/api/v1/knowledgebases \
+  -H "Content-Type: application/json" \
+  -d '{"name": "Vector-Only KB", "graph_enabled": false}'
+
+# Or disable graph on an existing KB
+curl -X PATCH http://localhost:8000/api/v1/knowledgebases/{kb_id} \
+  -H "Content-Type: application/json" \
+  -d '{"graph_enabled": false}'
+```
+
+**How it works:**
+- When `graph_enabled=false`, the KB's graph storage is replaced with `NullGraphStorage` — a no-op implementation that silently discards all graph writes
+- Document ingestion still works (text is chunked and embedded in the vector store), but no entities or relationships are extracted
+- The `naive` query mode (vector search only) works normally; graph-dependent modes (`local`, `global`, `hybrid`, `mix`) return results based on vector search alone
+- Graph API endpoints (`/graph/stats`, `/graph/entities`, etc.) return empty results for that KB
+- This is a per-KB setting — other KBs in the same deployment are unaffected
+
+**When to use:**
+- KBs where entity extraction adds noise (e.g., raw logs, structured data, code)
+- Faster document ingestion (skips LLM-based entity/relationship extraction)
+- Reduced LLM API costs (graph extraction requires additional LLM calls per document)
+- When only vector similarity search (`naive` mode) is needed
+
 ### Upload a Document
 
 ```bash
